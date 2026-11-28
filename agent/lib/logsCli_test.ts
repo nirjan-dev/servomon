@@ -3,183 +3,7 @@
 // engine on a Unix socket. A fake engine stands in for Docker so the
 // containers, states and failures are deterministic.
 import { assert, assertEquals } from "@std/assert";
-
-const MAIN = new URL("../main.ts", import.meta.url).pathname;
-// Local runs may need an alternative import map (see agent tests in CI).
-const DENO_CONFIG = Deno.env.get("SERVOMON_TEST_DENO_CONFIG");
-const ENGINE_ID = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
-const PROXY_ID = "a".repeat(64);
-const BACKUP_ID = "b".repeat(64);
-const DB_ID = "c".repeat(64);
-
-type FakeContainer = { Id: string; Names: string[]; State: string; Labels?: Record<string, string>; Command?: string };
-
-const CONTAINERS: FakeContainer[] = [
-  { Id: PROXY_ID, Names: ["/proxy"], State: "running", Labels: { secret: "label-value" }, Command: "nginx -g daemon off;" },
-  { Id: BACKUP_ID, Names: ["/backup"], State: "exited", Command: "backup.sh --password hunter2" },
-  { Id: DB_ID, Names: ["/db"], State: "running" },
-];
-
-const sourceId = (containerId: string) => `docker:${ENGINE_ID}/${containerId}`;
-
-/** Minimal Docker Engine over a Unix socket: /info and /containers/json. */
-function fakeEngine(path: string, state: { containers: FakeContainer[] }) {
-  const listener = Deno.listen({ transport: "unix", path });
-  const conns = new Set<Deno.Conn>();
-  const served = (async () => {
-    for await (const conn of listener) {
-      conns.add(conn);
-      (async () => {
-        try {
-          const buffer = new Uint8Array(8192);
-          let request = "";
-          while (!request.includes("\r\n\r\n")) {
-            const n = await conn.read(buffer);
-            if (n === null) return;
-            request += new TextDecoder().decode(buffer.subarray(0, n));
-          }
-          const target = request.split(" ")[1] ?? "";
-          const path = target.replace(/^\/v[\d.]+/, "");
-          let body = '{"message":"page not found"}';
-          let status = "404 Not Found";
-          if (path === "/info") {
-            body = JSON.stringify({ ID: ENGINE_ID, Name: "fake-engine" });
-            status = "200 OK";
-          } else if (path.startsWith("/containers/json") && path.includes("all=1")) {
-            body = JSON.stringify(state.containers);
-            status = "200 OK";
-          }
-          const bytes = new TextEncoder().encode(body);
-          await conn.write(new TextEncoder().encode(
-            `HTTP/1.0 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${bytes.length}\r\n\r\n`,
-          ));
-          await conn.write(bytes);
-        } catch {
-          // client went away
-        } finally {
-          conns.delete(conn);
-          try {
-            conn.close();
-          } catch {
-            // already closed
-          }
-        }
-      })();
-    }
-  })().catch(() => {});
-  return {
-    async close() {
-      listener.close();
-      for (const conn of conns) {
-        try {
-          conn.close();
-        } catch {
-          // already closed
-        }
-      }
-      await served;
-    },
-  };
-}
-
-type ConnectionCounter = { url: string; count(): number; close(): Promise<void> };
-
-/** Counts TCP connections, standing in for a Servomon server that must never be contacted. */
-function connectionCounter(): ConnectionCounter {
-  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  let connections = 0;
-  const accepted = (async () => {
-    for await (const conn of listener) {
-      connections++;
-      conn.close();
-    }
-  })().catch(() => {});
-  return {
-    url: `http://127.0.0.1:${(listener.addr as Deno.NetAddr).port}`,
-    count: () => connections,
-    async close() {
-      listener.close();
-      await accepted;
-    },
-  };
-}
-
-type Host = {
-  dir: string;
-  socket: string;
-  bin: string;
-  engine: { containers: FakeContainer[] };
-  server: ConnectionCounter;
-};
-
-const INHERITED_ENV = ["HOME", "DENO_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "NODE_USE_ENV_PROXY"];
-
-/** Install-like directory with an unenrolled .env, a fake engine and a sudo trap on PATH. */
-async function withHost(run: (host: Host) => Promise<void>) {
-  const root = await Deno.makeTempDir({ prefix: "servomon-logs-" });
-  const dir = `${root}/install`;
-  const bin = `${root}/bin`;
-  await Deno.mkdir(dir);
-  await Deno.mkdir(bin);
-  const socket = `${root}/docker.sock`;
-  const engine = { containers: [...CONTAINERS] };
-  const docker = fakeEngine(socket, engine);
-  const server = connectionCounter();
-  // Any sudo attempt leaves a marker instead of prompting.
-  await Deno.writeTextFile(`${bin}/sudo`, `#!/bin/sh\ntouch '${root}/sudo-was-called'\nexit 1\n`, { mode: 0o755 });
-  await Deno.writeTextFile(`${dir}/.env`, `SERVER_URL=${server.url}\nNAME=test-host\n`);
-  try {
-    await run({ dir, socket, bin, engine, server });
-    let sudoCalled = true;
-    try {
-      await Deno.stat(`${root}/sudo-was-called`);
-    } catch {
-      sudoCalled = false;
-    }
-    assertEquals(sudoCalled, false, "logs commands must never invoke sudo");
-    assertEquals(server.count(), 0, "logs commands must never contact the server");
-  } finally {
-    await docker.close();
-    await server.close();
-    await Deno.remove(root, { recursive: true });
-  }
-}
-
-type CliResult = { code: number; stdout: string; stderr: string };
-
-async function cli(host: Host, args: string[], extraEnv: Record<string, string> = {}): Promise<CliResult> {
-  const env: Record<string, string> = {};
-  for (const key of INHERITED_ENV) {
-    const value = Deno.env.get(key);
-    if (value !== undefined) env[key] = value;
-  }
-  Object.assign(env, {
-    PATH: `${host.bin}:/usr/bin:/bin`,
-    DOCKER_SOCKET: host.socket,
-    LOG_LEVEL: "error",
-    ...extraEnv,
-  });
-  const output = await new Deno.Command(Deno.execPath(), {
-    args: ["run", "-A", "--unstable-unsafe-proto", ...(DENO_CONFIG ? ["--config", DENO_CONFIG] : []), MAIN, "logs", ...args],
-    cwd: host.dir,
-    env,
-    clearEnv: true,
-    stdin: "null",
-    stdout: "piped",
-    stderr: "piped",
-  }).output();
-  return {
-    code: output.code,
-    stdout: new TextDecoder().decode(output.stdout),
-    stderr: new TextDecoder().decode(output.stderr),
-  };
-}
-
-/** The scan table row for one source, split on runs of 2+ spaces. */
-function row(stdout: string, id: string): string[] | undefined {
-  const line = stdout.split("\n").find((l) => l.includes(id));
-  return line?.trim().split(/\s{2,}/);
-}
+import { BACKUP_ID, cli, DB_ID, PROXY_ID, row, sourceId, startDaemon, terminal, withHost } from "./testHost.ts";
 
 Deno.test("logs scan lists every Docker container, including stopped ones, as Hidden without enrolling or uploading", async () => {
   await withHost(async (host) => {
@@ -269,64 +93,6 @@ Deno.test("logs remove works from stored identity while Docker is unavailable, a
     assertEquals(unknown.code, 1, "removing a source that was never shared is rejected as a likely typo");
   });
 });
-
-type Terminal = {
-  send(line: string): Promise<void>;
-  expect(pattern: RegExp, timeoutMs?: number): Promise<string>;
-  finish(): Promise<{ code: number; output: string }>;
-};
-
-/** Runs `logs …` on a pseudo-terminal (util-linux `script`), like a person at the host. */
-function terminal(host: Host, args: string[]): Terminal {
-  const env: Record<string, string> = {};
-  for (const key of INHERITED_ENV) {
-    const value = Deno.env.get(key);
-    if (value !== undefined) env[key] = value;
-  }
-  Object.assign(env, { PATH: `${host.bin}:/usr/bin:/bin`, DOCKER_SOCKET: host.socket, LOG_LEVEL: "error", TERM: "dumb" });
-  const quote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
-  const command = [Deno.execPath(), "run", "-A", "--unstable-unsafe-proto", ...(DENO_CONFIG ? ["--config", DENO_CONFIG] : []), MAIN, "logs", ...args]
-    .map(quote).join(" ");
-  const child = new Deno.Command("script", {
-    args: ["-qfec", command, "/dev/null"],
-    cwd: host.dir,
-    env,
-    clearEnv: true,
-    stdin: "piped",
-    stdout: "piped",
-    stderr: "inherit",
-  }).spawn();
-  const writer = child.stdin.getWriter();
-  let output = "";
-  let consumed = 0;
-  const reading = (async () => {
-    for await (const chunk of child.stdout.pipeThrough(new TextDecoderStream())) output += chunk;
-  })();
-  return {
-    async send(line) {
-      await writer.write(new TextEncoder().encode(`${line}\n`));
-    },
-    async expect(pattern, timeoutMs = 15_000) {
-      const deadline = Date.now() + timeoutMs;
-      for (;;) {
-        const fresh = output.slice(consumed).replaceAll("\r", "");
-        const match = pattern.exec(fresh);
-        if (match) {
-          consumed = output.length;
-          return fresh;
-        }
-        if (Date.now() > deadline) throw new Error(`timed out waiting for ${pattern}; got:\n${fresh}`);
-        await new Promise((r) => setTimeout(r, 25));
-      }
-    },
-    async finish() {
-      await writer.close().catch(() => {});
-      const { code } = await child.status;
-      await reading;
-      return { code, output: output.replaceAll("\r", "") };
-    },
-  };
-}
 
 Deno.test("logs manage: find a source, mark it List only, review the preview and apply", async () => {
   await withHost(async (host) => {
@@ -420,79 +186,6 @@ Deno.test("logs manage refuses to run without a terminal", async () => {
   });
 });
 
-type SyncBody = { revision: number; coverage: unknown; sources: unknown[] };
-type SyncRequest = { authorization: string | null; body: SyncBody };
-
-type Daemon = {
-  waitForSync(match: (s: SyncRequest) => boolean): Promise<SyncRequest>;
-  stop(): Promise<void>;
-};
-
-/**
- * Runs the agent daemon against a fake Servomon server. `failSyncs` makes the
- * first N inventory syncs fail with 503, like a server restart.
- */
-function startDaemon(host: Host, { failSyncs = 0 } = {}): Daemon {
-  const syncs: SyncRequest[] = [];
-  let failuresLeft = failSyncs;
-  const server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async (req) => {
-    const path = new URL(req.url).pathname;
-    if (path === "/api/logs/sync" && req.method === "POST") {
-      const body: SyncBody = await req.json();
-      if (failuresLeft > 0) {
-        failuresLeft--;
-        return new Response(null, { status: 503 });
-      }
-      syncs.push({ authorization: req.headers.get("authorization"), body });
-      return Response.json({ syncedAt: Date.now(), revision: body.revision });
-    }
-    await req.body?.cancel();
-    return new Response(null, { status: path === "/api/metrics" ? 200 : 503 });
-  });
-  const probe = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  const localPort = (probe.addr as Deno.NetAddr).port;
-  probe.close();
-  const env: Record<string, string> = {};
-  for (const key of INHERITED_ENV) {
-    const value = Deno.env.get(key);
-    if (value !== undefined) env[key] = value;
-  }
-  const daemon = new Deno.Command(Deno.execPath(), {
-    args: ["run", "-A", "--unstable-unsafe-proto", ...(DENO_CONFIG ? ["--config", DENO_CONFIG] : []), MAIN],
-    cwd: host.dir,
-    env: {
-      ...env,
-      PATH: `${host.bin}:/usr/bin:/bin`,
-      DOCKER_SOCKET: host.socket,
-      SERVER_URL: `http://127.0.0.1:${server.addr.port}`,
-      AGENT_TOKEN: "agent-token-for-test",
-      NAME: "test-host",
-      PORT: String(localPort),
-      LOG_LEVEL: "error",
-    },
-    clearEnv: true,
-    stdin: "null",
-    stdout: "null",
-    stderr: "null",
-  }).spawn();
-  return {
-    async waitForSync(match) {
-      const deadline = Date.now() + 30_000;
-      while (Date.now() < deadline) {
-        const found = syncs.find(match);
-        if (found) return found;
-        await new Promise((r) => setTimeout(r, 100));
-      }
-      throw new Error(`no matching sync; got ${JSON.stringify(syncs)}`);
-    },
-    async stop() {
-      daemon.kill("SIGTERM");
-      await daemon.status;
-      await server.shutdown();
-    },
-  };
-}
-
 Deno.test("the running agent syncs only listed sources' metadata to its own route, and follows local changes promptly", async () => {
   await withHost(async (host) => {
     assertEquals((await cli(host, ["share", sourceId(PROXY_ID), "--list-only"])).code, 0);
@@ -504,6 +197,7 @@ Deno.test("the running agent syncs only listed sources' metadata to its own rout
         revision: 1,
         coverage: { docker: { status: "ok" } },
         sources: [{ id: sourceId(PROXY_ID), kind: "docker", name: "proxy", state: "running", access: "list" }],
+        captures: [],
       });
       let status = "";
       for (let i = 0; i < 50 && !status.includes("up to date"); i++) {
@@ -518,7 +212,7 @@ Deno.test("the running agent syncs only listed sources' metadata to its own rout
       assertEquals((await cli(host, ["remove", sourceId(PROXY_ID)])).code, 0);
       const second = await daemon.waitForSync((s) => s.body.revision === 2);
       assert(Date.now() - removedAt < 10_000, "a local change syncs within seconds");
-      assertEquals(second.body, { revision: 2, coverage: { docker: { status: "unavailable", reason: "denied" } }, sources: [] });
+      assertEquals(second.body, { revision: 2, coverage: { docker: { status: "unavailable", reason: "denied" } }, sources: [], captures: [] });
     } finally {
       await daemon.stop();
     }

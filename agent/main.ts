@@ -24,7 +24,8 @@ import denoJSON from "./deno.json" with { type: "json" };
 const version = denoJSON.version;
 
 const PUSH_TIMEOUT_MS = 10_000;
-const LOG_SYNC_INTERVAL_MS = 60_000;
+// Also how soon a Debug session started in the dashboard reaches the agent.
+const LOG_SYNC_INTERVAL_MS = 15_000;
 const LOG_POLICY_CHECK_MS = 2_000;
 const TICKET_TIMEOUT_MS = 10_000;
 
@@ -365,9 +366,10 @@ if (SEND_REQUESTS) {
     timeoutMs: PUSH_TIMEOUT_MS,
     collect: getMetrics,
   });
-  // Log source catalog: its own route and client, so it can never delay metrics.
+  // Log source catalog and capture: their own routes and clients, so they can never delay metrics.
   startLogInventorySync({
     url: `${SERVER_URL}/api/logs/sync`,
+    batchUrl: `${SERVER_URL}/api/logs/batch`,
     token: AGENT_TOKEN,
     dir: agentDir(),
     dockerSocket,

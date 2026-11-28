@@ -13,8 +13,18 @@
 import { EngineError, type EngineFailure, engineGetJson } from "./dockerEngine.ts";
 
 export type SourceKind = "docker";
-/** Host exposure levels; later levels (timed debugging, capture) extend this. */
-export type Exposure = "hidden" | "list";
+/**
+ * Host exposure levels, narrowest first: `list` publishes metadata only;
+ * `timed` lets operators capture output in Debug sessions of at most one
+ * hour; `capture` allows Debug sessions of up to four hours.
+ */
+export type Exposure = "hidden" | "list" | "timed" | "capture";
+
+const EXPOSURE_RANK: Record<Exposure, number> = { hidden: 0, list: 1, timed: 2, capture: 3 };
+
+/** Longest Debug session each capture-capable exposure allows, counted from the session start. */
+export const MAX_SESSION_MS: Partial<Record<Exposure, number>> = { timed: 60 * 60_000, capture: 4 * 60 * 60_000 };
+
 export type DockerState = "created" | "running" | "paused" | "restarting" | "removing" | "exited" | "dead";
 /** `missing`: a listed source the engine no longer reports; `unknown`: the engine could not be asked. */
 export type SourceState = DockerState | "missing" | "unknown";
@@ -39,6 +49,12 @@ export type PolicyEntry = {
   /** Last known display name, for status and removal without a scan. */
   name: string;
   exposure: Exposure;
+  /**
+   * Identifies one capture grant (timed/capture only). Every change of
+   * exposure issues a new one, and the server ends sessions bound to an old
+   * one, so a re-shared source starts Off.
+   */
+  grant?: string;
   updatedAt: number;
 };
 
@@ -171,7 +187,7 @@ export async function applyChanges(
     if (policy.revision !== baseRevision) {
       throw new PolicyConflict(`the local policy changed since this preview (revision ${baseRevision} -> ${policy.revision})`);
     }
-    const widening = changes.filter((change) => change.from === "hidden" && change.to !== "hidden");
+    const widening = changes.filter((change) => EXPOSURE_RANK[change.to] > EXPOSURE_RANK[change.from]);
     const current = new Map<string, Candidate>();
     if (widening.length) {
       const scan = await rescan();
@@ -191,6 +207,7 @@ export async function applyChanges(
         containerId: change.containerId,
         name: current.get(change.id)?.name ?? change.name,
         exposure: change.to,
+        ...(MAX_SESSION_MS[change.to] ? { grant: crypto.randomUUID() } : {}),
         updatedAt: now,
       };
     }
@@ -227,6 +244,15 @@ export async function writeSyncState(dir: string, state: SyncState): Promise<voi
   await Deno.rename(tmp, path);
 }
 
+/** The agent's applied state for one capture session, reported on every sync. */
+export type CaptureReport = {
+  session: string;
+  /** `waiting`: the container is not running (or the stream ended) and will be reopened. */
+  state: "reading" | "waiting" | "failed";
+  /** Why a reader failed: `unsupported` logging driver, `missing` container, socket `denied`, other `error`. */
+  reason?: "unsupported" | "missing" | "denied" | "error";
+};
+
 /**
  * Body of `POST /api/logs/sync`: the sources this host lists and whether each
  * kind could be inventoried. Bounded metadata only: no labels, commands,
@@ -235,10 +261,19 @@ export async function writeSyncState(dir: string, state: SyncState): Promise<voi
 export type InventoryPayload = {
   revision: number;
   coverage: { docker: { status: "ok" } | { status: "unavailable"; reason: EngineFailure } };
-  sources: { id: string; kind: SourceKind; name: string; state: SourceState; access: Exclude<Exposure, "hidden"> }[];
+  sources: {
+    id: string;
+    kind: SourceKind;
+    name: string;
+    state: SourceState;
+    access: Exclude<Exposure, "hidden">;
+    grant?: string;
+  }[];
+  /** What the agent is doing for each capture session it knows (see logCapture.ts). */
+  captures: CaptureReport[];
 };
 
-export function inventoryPayload(policy: Policy, scan: Scan): InventoryPayload {
+export function inventoryPayload(policy: Policy, scan: Scan, captures: CaptureReport[]): InventoryPayload {
   const current = new Map(scan.sources.map((source) => [source.id, source]));
   const sources: InventoryPayload["sources"] = [];
   for (const [id, entry] of Object.entries(policy.sources)) {
@@ -250,6 +285,7 @@ export function inventoryPayload(policy: Policy, scan: Scan): InventoryPayload {
       name: found?.name ?? entry.name,
       state: found?.state ?? (scan.docker.status === "ok" ? "missing" : "unknown"),
       access: entry.exposure,
+      ...(entry.grant ? { grant: entry.grant } : {}),
     });
   }
   return {
@@ -258,5 +294,6 @@ export function inventoryPayload(policy: Policy, scan: Scan): InventoryPayload {
       docker: scan.docker.status === "ok" ? { status: "ok" } : { status: "unavailable", reason: scan.docker.reason },
     },
     sources,
+    captures,
   };
 }

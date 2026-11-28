@@ -1,9 +1,12 @@
 import { log } from "../../shared/lib/log.ts";
+import { type CaptureSession, startLogCapture } from "./logCapture.ts";
 import { inventoryPayload, type Policy, readPolicy, scanDocker, writeSyncState } from "./logSources.ts";
 
 export type LogInventorySyncOptions = {
   /** e.g. `${SERVER_URL}/api/logs/sync`; separate from metric ingestion and the command socket. */
   url: string;
+  /** e.g. `${SERVER_URL}/api/logs/batch`, where captured records are uploaded. */
+  batchUrl: string;
   token: string;
   /** Agent install directory holding the local log policy. */
   dir: string;
@@ -21,11 +24,15 @@ const FAILURE_REMINDER_MS = 5 * 60_000;
 const FIRST_RETRY_MS = 5_000;
 
 /**
- * Keeps the dashboard's catalog of this host's listed log sources current.
- * Syncs on start, whenever the local policy revision changes (so `logs
- * remove` reaches the server within seconds) and on a slower heartbeat for
- * container state and coverage. Never overlaps requests; records the last
- * acknowledged revision for `logs status`.
+ * Keeps the dashboard's catalog of this host's listed log sources current
+ * and runs the capture sessions it returns. Syncs on start, whenever the
+ * local policy revision changes (so `logs remove` reaches the server within
+ * seconds) or a capture's applied state changes, and on a heartbeat for
+ * container state, coverage and newly requested sessions. Never overlaps
+ * requests; records the last acknowledged revision for `logs status`.
+ *
+ * A new local policy revision is applied to running captures before any
+ * network request, so a local revocation stops reads even while offline.
  */
 export function startLogInventorySync(options: LogInventorySyncOptions): LogInventorySync {
   let client = Deno.createHttpClient({});
@@ -36,6 +43,19 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
   let syncedRevision: number | null = null;
   let failures = 0;
   let lastReminderAt = 0;
+  let sessions: CaptureSession[] = [];
+  let appliedRevision: number | null = null;
+  let reportPending = false;
+  const capture = startLogCapture({
+    url: options.batchUrl,
+    token: options.token,
+    dir: options.dir,
+    dockerSocket: options.dockerSocket,
+    timeoutMs: options.timeoutMs,
+    onChange: () => {
+      reportPending = true;
+    },
+  });
 
   function recordFailure(reason: string, fields: Record<string, unknown>): void {
     const now = Date.now();
@@ -50,20 +70,28 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
 
   async function sync(): Promise<void> {
     const now = Date.now();
-    // Failures back off from 5 s up to the heartbeat, including an unreadable policy file.
-    if (failures && now - lastAttemptAt < Math.min(options.intervalMs, FIRST_RETRY_MS * 2 ** (failures - 1))) return;
     let policy: Policy;
     try {
       policy = await readPolicy(options.dir);
     } catch (error) {
+      // An unreadable policy grants nothing: stop every capture.
+      capture.reconcile([], { version: 1, revision: -1, sources: {} });
+      if (failures && now - lastAttemptAt < Math.min(options.intervalMs, FIRST_RETRY_MS * 2 ** (failures - 1))) return;
       lastAttemptAt = now;
       recordFailure("policy", { error });
       return;
     }
-    // A new local revision goes out at once; otherwise sync on the heartbeat.
-    if (!failures && policy.revision === syncedRevision && now - lastAttemptAt < options.intervalMs) return;
+    if (policy.revision !== appliedRevision) {
+      appliedRevision = policy.revision;
+      capture.reconcile(sessions, policy);
+    }
+    // Failures back off from 5 s up to the heartbeat.
+    if (failures && now - lastAttemptAt < Math.min(options.intervalMs, FIRST_RETRY_MS * 2 ** (failures - 1))) return;
+    // A new local revision or capture state goes out at once; otherwise sync on the heartbeat.
+    if (!failures && !reportPending && policy.revision === syncedRevision && now - lastAttemptAt < options.intervalMs) return;
     lastAttemptAt = now;
-    const payload = inventoryPayload(policy, await scanDocker(options.dockerSocket));
+    reportPending = false;
+    const payload = inventoryPayload(policy, await scanDocker(options.dockerSocket), capture.reports());
     let response: Response;
     try {
       response = await fetch(options.url, {
@@ -84,11 +112,14 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
       recordFailure("http", { status: response.status });
       return;
     }
-    const ack = await response.json() as { syncedAt?: unknown; revision?: unknown };
+    const ack = await response.json() as { syncedAt?: unknown; revision?: unknown; sessions?: unknown };
     if (typeof ack.syncedAt === "number" && ack.revision === payload.revision) {
       syncedRevision = payload.revision;
       await writeSyncState(options.dir, { syncedAt: ack.syncedAt, revision: payload.revision });
     }
+    // Servers without capture send no sessions: nothing to capture.
+    sessions = Array.isArray(ack.sessions) ? ack.sessions.filter(isSession) : [];
+    capture.reconcile(sessions, await readPolicy(options.dir).catch(() => ({ version: 1 as const, revision: -1, sources: {} })));
     if (failures) log.info("log source sync recovered", { failures });
     failures = 0;
   }
@@ -111,7 +142,14 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
       stopped = true;
       clearTimeout(timer);
       await running;
+      await capture.stop();
       client.close();
     },
   };
+}
+
+function isSession(value: unknown): value is CaptureSession {
+  const s = value as Partial<CaptureSession> | null;
+  return typeof s?.source === "string" && typeof s.session === "string" && typeof s.grant === "string" &&
+    typeof s.startedAt === "number" && typeof s.until === "number";
 }
