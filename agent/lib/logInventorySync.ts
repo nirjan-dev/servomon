@@ -2,6 +2,7 @@ import { log } from "../../shared/lib/log.ts";
 import { type CaptureSession, MAX_LEASE_MS, startLogCapture } from "./logCapture.ts";
 import { reviewScope } from "./logReviewScope.ts";
 import { inventoryPayload, type Policy, readPolicy, scanAll, writeSyncState } from "./logSources.ts";
+import { restrictedProfile } from "./protectedLogs.ts";
 
 export type LogInventorySyncOptions = {
   /** e.g. `${SERVER_URL}/api/logs/sync`; separate from metric ingestion and the command socket. */
@@ -38,6 +39,7 @@ const FIRST_RETRY_MS = 5_000;
 export function startLogInventorySync(options: LogInventorySyncOptions): LogInventorySync {
   const base = options.url.endsWith("/api/logs/sync") ? options.url.slice(0, -"/api/logs/sync".length) : "";
   const scope = options.batchUrl === `${base}/api/logs/batch` ? reviewScope(base, options.token) : null;
+  const checkProtectedGrants = restrictedProfile() !== null;
   let client = Deno.createHttpClient({});
   let stopped = false;
   let timer: Parameters<typeof clearTimeout>[0];
@@ -87,7 +89,8 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
       recordFailure("policy", { error });
       return;
     }
-    if (policy.revision !== appliedRevision) {
+    // A host-admin can revoke a protected grant without changing agent policy.
+    if (policy.revision !== appliedRevision || checkProtectedGrants) {
       appliedRevision = policy.revision;
       capture.reconcile(sessions, policy);
     }

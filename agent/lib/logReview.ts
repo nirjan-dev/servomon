@@ -1,13 +1,14 @@
 import { copiedLogOutput, LOG_AUDIENCE, LOG_RETENTION, SESSION_APPROVAL_MS } from "../../shared/lib/logAccess.ts";
 import { reviewScope } from "./logReviewScope.ts";
 import { type Candidate, installLogApproval, type PolicyEntry, readPolicy, scanDocker, scanJournal } from "./logSources.ts";
+import { findProtectedGrant, LOG_HOST, protectedSourceId, restrictedProfile, surrenderGrant } from "./protectedLogs.ts";
 
 type Decision = "session" | "reusable" | "deny";
 type Review = { request: string; source: string; destination: string; expiresAt: number };
 type DecisionResult = { now: number; until: number | null };
 
-// Direct-read resolver. Protected sharing can substitute a scoped local exporter
-// here without trusting a display name or widening the installed agent's permissions.
+// Direct grants still re-resolve the native source; protected grants are
+// separately resolved and approved by the host administrator.
 async function resolveReviewSource(socket: string, id: string, entry: PolicyEntry): Promise<Candidate | undefined> {
   if (entry.kind === "docker") {
     const { docker, sources } = await scanDocker(socket);
@@ -55,39 +56,60 @@ export async function reviewLogAccess(options: {
   const policy = await readPolicy(options.dir);
   const entry = Object.hasOwn(policy.sources, request.source) ? policy.sources[request.source] : undefined;
   if (entry?.exposure !== "list") throw new Error("Requested source is not list-only on this host");
-  const local = await resolveReviewSource(options.socket, request.source, entry);
+  const profile = restrictedProfile();
+  const protectedReview = entry.protected && protectedSourceId(entry.kind, request.source) &&
+    profile?.uid === Deno.uid() && profile?.destination === destination;
+  const local = entry.protected ? undefined : await resolveReviewSource(options.socket, request.source, entry);
   console.log(`Local source: ${local?.name ?? entry.name} (${request.source})`);
   console.log(`Request expires: ${new Date(request.expiresAt).toISOString()}`);
   console.log(`Output: ${copiedLogOutput(entry.kind, request.source)}`);
   console.log(`Destination: ${destination}\nAudience: ${LOG_AUDIENCE}\nRetention: ${LOG_RETENTION}.`);
-  if (local) {
+  if (local || protectedReview) {
     console.log("1. Allow this session: start one Debug capture on next sync, up to 15 minutes from approval.");
     console.log("2. Allow future captures: leave capture Off until an operator starts Debug (up to 4 hours) or Always.");
+    if (protectedReview) console.log("Protected output requires a separate local host-admin approval before any content can be read.");
   } else {
     console.log("Source unavailable for direct capture by this user. No permissions will be changed; only denial is available.");
   }
   console.log("3. Deny");
-  const input = (await options.prompt(local ? "Decision [1/2/3, Enter cancels]: " : "Decision [3, Enter cancels]: "))?.trim();
+  const input = (await options.prompt(local || protectedReview ? "Decision [1/2/3, Enter cancels]: " : "Decision [3, Enter cancels]: "))?.trim();
   if (input === "3") {
     await post<DecisionResult>({ request: request.request, decision: "deny" });
     console.log("Request denied. Local policy unchanged.");
     return 0;
   }
-  if (!local || (input !== "1" && input !== "2")) {
+  if ((!local && !protectedReview) || (input !== "1" && input !== "2")) {
     console.log("Cancelled. Local policy unchanged.");
     return 0;
   }
   const decision = input === "1" ? "session" : "reusable";
-  const applied = await installLogApproval(options.dir, policy.revision, local.id, async () => {
-    if (!await resolveReviewSource(options.socket, local.id, entry)) throw new Error("The exact local source is no longer available");
-    const sentAt = Date.now();
-    const result = await post<DecisionResult>({ request: request.request, decision });
-    const approval = { ...scope, request: request.request };
-    if (decision === "reusable") return { ...approval, decision };
-    const remaining = result.until === null ? 0 : Math.min(SESSION_APPROVAL_MS, result.until - result.now);
-    const deadline = sentAt + remaining;
-    if (!Number.isFinite(deadline) || deadline <= Date.now()) throw new Error("The approved session deadline has passed");
-    return { ...approval, decision, deadline };
+  const applied = await installLogApproval(options.dir, policy.revision, request.source, async () => {
+    if (local && !await resolveReviewSource(options.socket, local.id, entry)) throw new Error("The exact local source is no longer available");
+    const { source, request: requestId } = request;
+    if (protectedReview) {
+      console.log(`In a separate terminal, as host administrator, run:\n  sudo ${LOG_HOST} grant '${request.source}' '${request.request}' '${scope.enrollment}' ${decision}`);
+      const answer = await options.prompt("After host approval, type yes to finish this review; Enter cancels: ");
+      if (answer?.trim() !== "yes") {
+        const unused = findProtectedGrant(entry.kind, source, requestId, scope.enrollment, decision);
+        if (unused) await surrenderGrant(unused);
+        throw new Error("Review cancelled. Local policy unchanged.");
+      }
+    }
+    const grant = protectedReview ? findProtectedGrant(entry.kind, source, requestId, scope.enrollment, decision) : undefined;
+    if (protectedReview && !grant) throw new Error("No matching host-admin grant. Local policy unchanged.");
+    try {
+      const sentAt = Date.now();
+      const result = await post<DecisionResult>({ request: request.request, decision });
+      const approval = { ...scope, request: request.request, ...(grant ? { handle: grant.handle } : {}) };
+      if (decision === "reusable") return { ...approval, decision };
+      const remaining = result.until === null ? 0 : Math.min(SESSION_APPROVAL_MS, result.until - result.now);
+      const deadline = Math.min(sentAt + remaining, grant?.deadline ?? Infinity);
+      if (!Number.isFinite(deadline) || deadline <= Date.now()) throw new Error("The approved session deadline has passed");
+      return { ...approval, decision, deadline };
+    } catch (error) {
+      if (grant) await surrenderGrant(grant);
+      throw error;
+    }
   });
   console.log(`Approved locally (revision ${applied.revision}). Waiting for agent sync.`);
   return 0;

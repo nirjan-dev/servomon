@@ -7,6 +7,7 @@ import { containerCpuPercent, containerMemory } from "./lib/containerStats.ts";
 import { parseSelfCommand, runSelfCommand } from "./lib/selfManage.ts";
 import { agentDir, parseLogsCommand, runLogsCommand } from "./lib/logsCli.ts";
 import { startLogInventorySync } from "./lib/logInventorySync.ts";
+import { restrictedProfile } from "./lib/protectedLogs.ts";
 import "@std/dotenv/load";
 import type {
   Metrics,
@@ -65,6 +66,8 @@ if (Deno.args.length && !enrollOnly) {
   console.error("Usage: servomon-agent [enroll | logs <scan|manage|share|remove|review|status> | upgrade [--version vX.Y.Z | --check] | uninstall | --version]");
   Deno.exit(1);
 }
+const restricted = restrictedProfile();
+if (restricted && Deno.uid() !== restricted.uid) throw new Error("Run restricted Servomon as its dedicated service user");
 const LOG_LEVEL = Deno.env.get("LOG_LEVEL");
 if (!configureLogging(LOG_LEVEL)) {
   log.warn("invalid LOG_LEVEL; using info", { value: LOG_LEVEL, allowed: ["error", "warn", "info", "debug"] });
@@ -93,10 +96,12 @@ if (!AGENT_TOKEN) {
 }
 if (enrollOnly) Deno.exit(0);
 
-const dockerSocket = await resolveDockerSocket();
+const dockerSocket = restricted ? "/run/servomon-logs-no-direct-docker.sock" : await resolveDockerSocket();
 Deno.env.set("DOCKER_SOCKET", dockerSocket);
-const dockerAccess = await probeDockerSocket(dockerSocket);
-if (dockerAccess === "denied") {
+const dockerAccess = restricted ? "restricted" : await probeDockerSocket(dockerSocket);
+if (restricted) {
+  log.info("restricted profile: direct Docker metrics and actions are unavailable");
+} else if (dockerAccess === "denied") {
   log.warn("docker socket not accessible; containers will not be reported", {
     socket: dockerSocket,
     user: Deno.env.get("USER") ?? Deno.uid(),
@@ -250,6 +255,7 @@ async function getDiskStats(): Promise<DiskInfo[]> {
 }
 
 async function getContainersInfo(): Promise<ContainerInfo[]> {
+  if (restricted) return [];
   const rawContainerStats = await dockerContainerStats("*");
   const dockerContainersInfo = await dockerContainers();
   const containerStats: ContainerInfo[] = rawContainerStats
@@ -390,30 +396,32 @@ async function handler(_req: Request): Promise<Response> {
   });
 }
 
-const ws = new CommandResponderWebsocketClient({
-  url: `${SERVER_URL}/api/ws`,
-  // S1: mint a fresh single-use ticket per connection attempt.
-  resolveUrl: async () => {
-    const ticketRes = await fetch(`${SERVER_URL}/api/ws-ticket`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${AGENT_TOKEN}` },
-      signal: AbortSignal.timeout(TICKET_TIMEOUT_MS),
-    });
-    if (!ticketRes.ok) {
-      await ticketRes.body?.cancel();
-      throw new Error(`WS ticket mint failed with HTTP ${ticketRes.status}`);
-    }
-    const { ticket } = (await ticketRes.json()) as { ticket: string };
-    const wsUrl = new URL(`${SERVER_URL}/api/ws`);
-    wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
-    wsUrl.searchParams.set("type", "server");
-    wsUrl.searchParams.set("name", NAME);
-    wsUrl.searchParams.set("ticket", ticket);
-    return wsUrl.toString();
-  },
-});
+if (!restricted) {
+  const ws = new CommandResponderWebsocketClient({
+    url: `${SERVER_URL}/api/ws`,
+    // S1: mint a fresh single-use ticket per connection attempt.
+    resolveUrl: async () => {
+      const ticketRes = await fetch(`${SERVER_URL}/api/ws-ticket`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${AGENT_TOKEN}` },
+        signal: AbortSignal.timeout(TICKET_TIMEOUT_MS),
+      });
+      if (!ticketRes.ok) {
+        await ticketRes.body?.cancel();
+        throw new Error(`WS ticket mint failed with HTTP ${ticketRes.status}`);
+      }
+      const { ticket } = (await ticketRes.json()) as { ticket: string };
+      const wsUrl = new URL(`${SERVER_URL}/api/ws`);
+      wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
+      wsUrl.searchParams.set("type", "server");
+      wsUrl.searchParams.set("name", NAME);
+      wsUrl.searchParams.set("ticket", ticket);
+      return wsUrl.toString();
+    },
+  });
 
-await ws.connect();
+  await ws.connect();
+}
 
 Deno.serve({
   hostname: "127.0.0.1",

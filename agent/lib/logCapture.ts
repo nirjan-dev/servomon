@@ -23,6 +23,7 @@ import { type DockerLogLine, followDockerLogs, LogStreamError, type LogStreamNam
 import { followJournalLogs, type JournalLogLine, type JournalRecordMeta } from "./journalLogs.ts";
 import { approvalInScope, type ReviewScope } from "./logReviewScope.ts";
 import { type CaptureReport, MAX_SESSION_MS, type Policy, type SourceKind } from "./logSources.ts";
+import { activeProtectedGrant, followProtected, type ProtectedGrant, protectedGrantPresent, restrictedProfile } from "./protectedLogs.ts";
 
 /** A capture session as the server lists it on sync. */
 export type CaptureSession = {
@@ -139,6 +140,8 @@ type Reader = {
   session: CaptureSession;
   kind: SourceKind;
   target: string;
+  protectedGrant?: ProtectedGrant;
+  renewProtected?: (until: number) => void;
   /** Session start or lease-recovery time (no backfill before this). */
   startAtMs: number;
   deadline: number;
@@ -166,6 +169,7 @@ type Batch = { id: string; reader: Reader; count: number; body: string; checkpoi
 
 export function startLogCapture(options: LogCaptureOptions): LogCapture {
   const readers = new Map<string, Reader>();
+  const restricted = restrictedProfile();
   /** Sessions that ended here (deadline, rejection): never reopened, even if a stale sync still lists them. */
   const finished = new Set<string>();
   /** Sessions whose 60 s lease lapsed while disconnected; if renewed later, start from renewal time (never backfill). */
@@ -250,41 +254,58 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
       let wait = REOPEN_MS;
       const reopenedAt = Date.now();
       try {
+        const onOpen = () => setReport(reader, { session: reader.session.session, state: "reading" });
         if (reader.kind === "journal") {
-          await followJournalLogs({
+          const onGap = () => {
+            reader.gap ??= "cursor";
+          };
+          if (reader.protectedGrant) {
+            await followProtected({
+              grant: reader.protectedGrant,
+              sinceNs: BigInt(reader.startAtMs) * 1_000_000n,
+              cursor: reader.lastCursor,
+              leaseUntil: reader.leaseUntil,
+              renew: (renew) => reader.renewProtected = renew,
+              signal,
+              onGap,
+              onOpen,
+              onJournal: (line) => enqueueJournal(reader, line, line.timeMs === null || line.timeMs < reopenedAt),
+            });
+          } else await followJournalLogs({
             target: reader.target,
             cursor: reader.lastCursor,
             startedAt: reader.startAtMs,
             maxLineBytes: MAX_MESSAGE_BYTES,
             signal,
-            onGap: () => {
-              reader.gap ??= "cursor";
-            },
+            onGap,
             onLine: (line, historical) => enqueueJournal(reader, line, historical),
-            onOpen: () => setReport(reader, { session: reader.session.session, state: "reading" }),
+            onOpen,
           });
         } else {
           const boundary = reader.lastDocker;
           const sinceNs = boundary?.ns ?? BigInt(reader.startAtMs) * 1_000_000n;
           let skip = boundary?.count ?? Number.POSITIVE_INFINITY;
-          await followDockerLogs({
-            socket: options.dockerSocket,
-            containerId: reader.target,
-            sinceNs,
-            maxLineBytes: MAX_MESSAGE_BYTES,
-            signal,
-            onLine: (line) => {
-              if (line.timeNs !== null && line.timeNs < sinceNs) return;
-              if (boundary && line.timeNs === boundary.ns && skip > 0) {
-                skip--;
-                return;
-              }
-              // Even without a surviving checkpoint, Docker may resend
-              // buffered lines from the session start. Keep them for review,
-              // but never page on output already present when this read began.
-              enqueueDocker(reader, line, line.timeNs !== null && line.timeNs / 1_000_000n < reopenedAt);
-            },
-            onOpen: () => setReport(reader, { session: reader.session.session, state: "reading" }),
+          const onLine = (line: DockerLogLine) => {
+            if (line.timeNs !== null && line.timeNs < sinceNs) return;
+            if (boundary && line.timeNs === boundary.ns && skip > 0) {
+              skip--;
+              return;
+            }
+            // Keep engine backlog for review, but never page on historical output.
+            enqueueDocker(reader, line, line.timeNs !== null && line.timeNs / 1_000_000n < reopenedAt);
+          };
+          if (reader.protectedGrant) {
+            await followProtected({
+              grant: reader.protectedGrant,
+              sinceNs,
+              leaseUntil: reader.leaseUntil,
+              renew: (renew) => reader.renewProtected = renew,
+              signal,
+              onDocker: onLine,
+              onOpen,
+            });
+          } else await followDockerLogs({
+            socket: options.dockerSocket, containerId: reader.target, sinceNs, maxLineBytes: MAX_MESSAGE_BYTES, signal, onLine, onOpen,
           });
         }
         // The stream ended: reopen until the session ends.
@@ -294,18 +315,22 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
         setReport(reader, { session: reader.session.session, state: "failed", reason });
         log.warn("log capture cannot read source", { source: reader.session.source, reason });
         wait = FAILED_RETRY_MS;
+      } finally {
+        reader.renewProtected = undefined;
       }
       await sleep(wait, signal);
     }
   }
 
   function scheduleLease(reader: Reader, leaseUntil: number): void {
+    if (reader.leaseTimer !== undefined && reader.leaseUntil === leaseUntil) return;
     reader.leaseUntil = leaseUntil;
+    reader.renewProtected?.(leaseUntil);
     clearTimeout(reader.leaseTimer);
     reader.leaseTimer = setTimeout(() => endLease(reader), Math.max(0, leaseUntil - Date.now()));
   }
 
-  function start(session: CaptureSession, kind: SourceKind, target: string, deadline: number, leaseUntil: number): void {
+  function start(session: CaptureSession, kind: SourceKind, target: string, deadline: number, leaseUntil: number, protectedGrant?: ProtectedGrant): void {
     const abort = new AbortController();
     const afterExpiredLease = leaseExpired.delete(session.session);
     const saved = afterExpiredLease ? undefined : checkpoints[session.session];
@@ -317,6 +342,7 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
     const startAtMs = resumedAfterGap || (session.runId && !checkpoint) ? Date.now() : session.startedAt;
     const reader: Reader = {
       session,
+      protectedGrant,
       kind,
       target,
       startAtMs,
@@ -444,6 +470,10 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
   async function upload(): Promise<void> {
     const batch = inflight ?? nextBatch(false);
     if (!batch) return;
+    if (batch.reader.protectedGrant && !protectedGrantPresent(batch.reader.protectedGrant)) {
+      end(batch.reader, "protected grant withdrawn");
+      return;
+    }
     inflight = batch;
     let response: Response;
     try {
@@ -453,9 +483,10 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
         headers: { authorization: `Bearer ${options.token}`, "content-type": "application/json" },
         body: batch.body,
         client,
-        signal: AbortSignal.timeout(options.timeoutMs),
+        signal: AbortSignal.any([batch.reader.abort.signal, AbortSignal.timeout(options.timeoutMs)]),
       });
     } catch (error) {
+      if (batch.reader.abort.signal.aborted) return;
       client.close();
       client = Deno.createHttpClient({});
       retryMs = Math.min(UPLOAD_RETRY_MAX_MS, Math.max(1_000, retryMs * 2));
@@ -509,12 +540,14 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
     reconcile(sessions, policy, authoritative = false) {
       if (stopped) return;
       const now = Date.now();
-      const wanted = new Map<string, { session: CaptureSession; kind: SourceKind; target: string; deadline: number; leaseUntil: number }>();
+      const wanted = new Map<string, { session: CaptureSession; kind: SourceKind; target: string; deadline: number; leaseUntil: number; protectedGrant?: ProtectedGrant }>();
       for (const id of finished) if (!sessions.some((s) => s.session === id)) finished.delete(id);
       for (const session of sessions) {
         const entry = policy.sources[session.source];
         if (!entry) continue;
         const approval = entry.exposure === "list" ? approvalInScope(entry.approval, options.reviewScope) : undefined;
+        const protectedGrant = entry.protected ? activeProtectedGrant(session.source, entry) : undefined;
+        if ((restricted || entry.protected) && !protectedGrant) continue;
         if ((approval?.request ?? entry.grant) !== session.grant) continue;
         const mode = session.mode ?? (session.until === null ? "always" : "debug");
         let deadline: number;
@@ -534,7 +567,7 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
         const rawLease = typeof session.leaseUntil === "number" ? session.leaseUntil : now + MAX_LEASE_MS;
         const leaseUntil = Math.min(deadline, rawLease, now + MAX_LEASE_MS);
         if (leaseUntil <= now) continue;
-        wanted.set(session.session, { session, kind: entry.kind, target: entry.containerId, deadline, leaseUntil });
+        wanted.set(session.session, { session, kind: entry.kind, target: entry.containerId, deadline, leaseUntil, protectedGrant });
       }
       for (const reader of [...readers.values()]) {
         if (!wanted.has(reader.session.session)) end(reader, "no longer granted or requested");
@@ -545,7 +578,7 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
           existing.session = want.session;
           scheduleLease(existing, want.leaseUntil);
         } else if (!finished.has(id)) {
-          start(want.session, want.kind, want.target, want.deadline, want.leaseUntil);
+          start(want.session, want.kind, want.target, want.deadline, want.leaseUntil, want.protectedGrant);
         }
       }
       // Before first sync, an empty local view says nothing about the

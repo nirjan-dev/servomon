@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { canonicalLogDestination } from "../../shared/lib/logAccess.ts";
 
 export type ReviewScope = { destination: string; enrollment: string };
-export type HostApproval = ReviewScope & { request: string } & (
+export type HostApproval = ReviewScope & { request: string; handle?: string } & (
   | { decision: "session"; deadline: number }
   | { decision: "reusable" }
 );
