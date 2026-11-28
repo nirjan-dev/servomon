@@ -12,6 +12,7 @@ import {
   useLogEntries,
 } from "~/composables/useLogEntries";
 import { containerIdOf, type LogCoverageGap, useLogSources } from "~/composables/useLogSources";
+import type { logStore } from "~/server/utils/logStore";
 import { PAGE_CONTENT } from "~/utils/layout";
 
 // Browse: captured entries for one system, newest first. System, source and
@@ -19,7 +20,7 @@ import { PAGE_CONTENT } from "~/utils/layout";
 // scoped; the find text, severity and stream filters stay in this page.
 const route = useRoute();
 const router = useRouter();
-const { systems, loaded: catalogLoaded, setCapture, refresh: refreshCatalog } = useLogSources();
+const { systems, loaded: catalogLoaded, refresh: refreshCatalog, setCapture } = useLogSources();
 const { entries, older, partial, loading, failed, following, load, loadOlder, setFollowing, context } = useLogEntries();
 const now = useNow();
 const LEASE_MS = 60_000;
@@ -77,30 +78,27 @@ onUnmounted(() => clearTimeout(findTimer));
 const catalogEntry = computed(() => systems.value.find((s) => s.system === system.value));
 const selectedSource = computed(() => catalogEntry.value?.sources.find((s) => s.id === sourceFilter.value));
 
-// Sources with retained entries, including ones no longer listed by the host.
-type RetainedSummary = {
-  source: string;
-  name: string | null;
-  entries: number;
-  oldest: number;
-  newest: number;
-  dropped: number;
-  lastBatchAt: number | null;
-  gaps: LogCoverageGap[];
-};
-const retained = ref<RetainedSummary[]>([]);
+type RetainedReport = Awaited<ReturnType<typeof logStore.retained>>;
+const report = shallowRef<RetainedReport | null>(null);
+const retained = computed(() => report.value?.sources ?? []);
+let reportRequest = 0;
 async function refreshRetained(name: string) {
-  if (!name) {
-    retained.value = [];
-    return;
-  }
+  const request = ++reportRequest;
+  if (!name) return;
   try {
-    retained.value = (await $fetch<{ sources: RetainedSummary[] }>("/api/logs/retained", { query: { system: name } })).sources;
+    const next = await $fetch<RetainedReport>("/api/logs/retained", { query: { system: name } });
+    if (request !== reportRequest) return;
+    const prior = erasureCursor(report.value);
+    report.value = next;
+    if (erasureCursor(next) > prior) refreshErasedView();
   } catch (error) {
     console.log({ error });
   }
 }
-watch(system, (name) => void refreshRetained(name), { immediate: true });
+watch(system, (name) => {
+  report.value = null;
+  void refreshRetained(name);
+}, { immediate: true });
 watch(systems, () => void refreshRetained(system.value));
 
 const systemItems = computed(() => systems.value.map((s) => ({ label: s.system, value: s.system })));
@@ -164,6 +162,15 @@ function clearSurrounding() {
   contextRequest++;
   surrounding.value = null;
   contextFailed.value = false;
+}
+
+function refreshErasedView() {
+  if (linkedEvidence.value) {
+    clearSurrounding();
+    void showSurrounding(linkedEvidence.value);
+  } else {
+    reload();
+  }
 }
 
 async function showSurrounding(seq: number) {
@@ -280,15 +287,73 @@ const selectedRetained = computed(() =>
   sourceFilter.value === ALL ? null : retained.value.find((r) => r.source === sourceFilter.value) ?? null,
 );
 
-const scopeDropped = computed(() => {
-  if (selectedSource.value) return selectedSource.value.dropped;
-  if (selectedRetained.value) return selectedRetained.value.dropped;
-  const catalogDrops = (catalogEntry.value?.sources ?? []).reduce((sum, s) => sum + s.dropped, 0);
-  const retainedDrops = retained.value
-    .filter((r) => !(catalogEntry.value?.sources ?? []).some((s) => s.id === r.source))
-    .reduce((sum, r) => sum + r.dropped, 0);
-  return catalogDrops + retainedDrops;
+function erasureCursor(value: RetainedReport | null) {
+  if (!value) return 0;
+  let cursor = 0;
+  for (const item of value.erasures) {
+    if (sourceFilter.value === ALL || sourceFilter.value === item.source) cursor = Math.max(cursor, item.cursor);
+  }
+  return cursor;
+}
+
+const scopeStats = computed(() => {
+  const rows = sourceFilter.value === ALL ? retained.value : selectedRetained.value ? [selectedRetained.value] : [];
+  const total = { bytes: 0, entries: 0, oldest: null as number | null, newest: null as number | null, host: 0, budget: 0, pressure: 0 };
+  for (const row of rows) {
+    total.bytes += row.bytes;
+    total.entries += row.entries;
+    if (row.oldest !== null) total.oldest = Math.min(total.oldest ?? row.oldest, row.oldest);
+    if (row.newest !== null) total.newest = Math.max(total.newest ?? row.newest, row.newest);
+    total.host += row.dropped;
+    total.budget += row.storageDropped;
+    total.pressure += row.pressureDropped;
+  }
+  return total;
 });
+const scopeDropped = computed(() => scopeStats.value.host + scopeStats.value.budget + scopeStats.value.pressure);
+const scopeRetainedEntries = computed(() => scopeStats.value.entries);
+
+const pressureReason = {
+  "free-space": "Shared volume reached the log free-space reserve.",
+  "physical-budget": "Log database and sidecar files reached the operating budget.",
+  "database-budget": "Log database reached its page budget.",
+};
+
+function sizeLabel(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+const retainedTime = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "short" });
+const confirm = useConfirmDialog();
+const toast = useToast();
+const purging = ref(false);
+async function purgeHistory() {
+  const systemName = system.value;
+  const source = sourceFilter.value;
+  if (!systemName || source === ALL || purging.value) return;
+  const name = selectedSource.value?.name ?? selectedRetained.value?.name ?? source;
+  const continuing = selectedSource.value?.capture
+    ? "Active capture continues with fresh output when the agent checks in; stop capture separately to prevent future collection."
+    : "Capture is currently off; purging does not change host permissions or start collection.";
+  purging.value = true;
+  try {
+    if (!await confirm({
+      title: "Purge this source's retained history?",
+      description: `${systemName} · ${name} (${source}). This deletes retained logs and associated attention evidence from Servomon for this source only. It does not delete original host logs or backups. ${continuing}`,
+      confirmLabel: "Purge history",
+    })) return;
+    await $fetch("/api/logs/purge", { method: "POST", body: { system: systemName, source, confirmed: true } });
+    if (system.value === systemName && (sourceFilter.value === ALL || sourceFilter.value === source)) refreshErasedView();
+    await refreshCatalog();
+    toast.add({ title: "Source history purged", color: "success" });
+  } catch {
+    toast.add({ title: "Couldn't purge source history", color: "error" });
+  } finally {
+    purging.value = false;
+  }
+}
 
 const scopeGaps = computed<LogCoverageGap[]>(() => {
   if (selectedSource.value) return selectedSource.value.gaps;
@@ -299,12 +364,6 @@ const scopeGaps = computed<LogCoverageGap[]>(() => {
     if (!(catalogEntry.value?.sources ?? []).some((s) => s.id === r.source)) all.push(...r.gaps);
   }
   return all;
-});
-
-const scopeRetainedEntries = computed(() => {
-  if (selectedSource.value) return selectedSource.value.retainedEntries;
-  if (selectedRetained.value) return selectedRetained.value.entries;
-  return retained.value.reduce((sum, r) => sum + r.entries, 0);
 });
 
 const permissionLost = computed(() => {
@@ -376,6 +435,7 @@ const emptyText = computed(() => {
   if (selectedSource.value && (selectedSource.value.lastCapture?.endReason === "replaced" || selectedSource.value.replacedBy)) {
     return `Capture stopped: container replaced · Review replacement. No entries for this container in the ${windowLabel}.`;
   }
+  if (report.value?.storage.pressure) return `Log storage paused new writes. No retained entries in the ${windowLabel}.`;
   if (hostOffline.value && scopeRetainedEntries.value > 0) {
     return `Agent offline (${ageLabel(Math.max(0, now.value - (catalogEntry.value?.syncedAt ?? now.value)))}) · retained history is available outside the ${windowLabel}.`;
   }
@@ -471,7 +531,35 @@ const emptyText = computed(() => {
             />
           </div>
         </div>
+        <div v-if="report" class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-default pt-3 text-sm">
+          <div class="space-y-1 text-muted">
+            <p v-if="scopeStats.oldest !== null && scopeStats.newest !== null">
+              Retained: {{ retainedTime.format(scopeStats.oldest) }} – {{ retainedTime.format(scopeStats.newest) }} · {{ sizeLabel(scopeStats.bytes) }}
+            </p>
+            <p v-else>No retained history in this scope</p>
+            <p>{{ scopeStats.entries }} retained · {{ scopeDropped }} dropped</p>
+            <p>Log files: {{ sizeLabel(report.storage.physicalBytes) }} / {{ sizeLabel(report.storage.limitBytes) }} · Shared volume free: {{ sizeLabel(report.storage.freeBytes) }}</p>
+          </div>
+          <UButton
+            v-if="selectedSource?.capture || selectedRetained"
+            label="Purge this source's retained history"
+            color="error"
+            variant="outline"
+            size="sm"
+            :loading="purging"
+            @click="purgeHistory"
+          />
+        </div>
       </AppPanel>
+
+      <UAlert
+        v-if="report?.storage.pressure"
+        color="warning"
+        variant="subtle"
+        icon="i-lucide-hard-drive"
+        title="Log storage paused new writes"
+        :description="`${pressureReason[report.storage.pressure]} Collection can resume automatically when space is available. Metrics use separate storage.`"
+      />
 
       <UAlert
         v-if="selectedSource && (selectedSource.lastCapture?.endReason === 'replaced' || selectedSource.replacedBy)"
@@ -533,7 +621,9 @@ const emptyText = computed(() => {
         :description="
           [
             ...scopeGaps.slice(0, 3).map(gapText),
-            ...(scopeDropped > 0 ? [`${scopeDropped} record${scopeDropped === 1 ? ' was' : 's were'} dropped when the host queue was full.`] : []),
+            ...(scopeStats.host ? [`${scopeStats.host} dropped by the host queue.`] : []),
+            ...(scopeStats.budget ? [`${scopeStats.budget} dropped to protect retained log allowances.`] : []),
+            ...(scopeStats.pressure ? [`${scopeStats.pressure} refused under disk pressure (recent observations).`] : []),
           ].join(' ')
         "
       />

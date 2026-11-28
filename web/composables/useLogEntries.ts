@@ -39,7 +39,7 @@ export type LogFilters = {
   text?: string;
 };
 
-type Page = { entries: LogEntry[]; older: number | null; newer: number | null; partial: boolean; newest: number };
+type Page = { entries: LogEntry[]; older: number | null; newer: number | null; partial: boolean; newest: number; cursorGeneration: number };
 
 export const SEVERITY_LABEL: Record<LogSeverity, string> = {
   emergency: "EMERG",
@@ -79,6 +79,7 @@ export function useLogEntries() {
   const following = ref(false);
   let filters: LogFilters | null = null;
   let newest = 0;
+  let cursorGeneration = 0;
   let generation = 0;
   let timer: ReturnType<typeof setInterval> | undefined;
 
@@ -91,6 +92,9 @@ export function useLogEntries() {
     filters = next;
     const current = ++generation;
     loading.value = true;
+    entries.value = [];
+    older.value = null;
+    partial.value = false;
     try {
       const page = await fetchPage({ ...next });
       if (current !== generation) return;
@@ -98,6 +102,7 @@ export function useLogEntries() {
       older.value = page.older;
       partial.value = page.partial;
       newest = page.newest;
+      cursorGeneration = page.cursorGeneration;
       failed.value = false;
     } catch (error) {
       if (current !== generation) return;
@@ -115,12 +120,17 @@ export function useLogEntries() {
     const current = generation;
     loading.value = true;
     try {
-      const page = await fetchPage({ ...filters, before: older.value });
+      const page = await fetchPage({ ...filters, before: older.value, cursorGeneration });
       if (current !== generation) return;
       entries.value = [...entries.value, ...page.entries].slice(0, MAX_ROWS);
       older.value = entries.value.length >= MAX_ROWS ? entries.value.at(-1)!.seq : page.older;
       partial.value = page.partial;
     } catch (error) {
+      if (current !== generation) return;
+      if (error instanceof Error && "status" in error && error.status === 409) {
+        await load(filters);
+        return;
+      }
       console.log({ error });
       failed.value = true;
     } finally {
@@ -129,10 +139,10 @@ export function useLogEntries() {
   }
 
   async function poll() {
-    if (!filters || document.visibilityState !== "visible") return;
+    if (!filters || loading.value || document.visibilityState !== "visible") return;
     const current = generation;
     try {
-      const page = await fetchPage({ ...filters, after: newest });
+      const page = await fetchPage({ ...filters, after: newest, cursorGeneration });
       if (current !== generation || !following.value) return;
       newest = page.newer ?? Math.max(newest, page.newest);
       if (!page.entries.length) return;
@@ -143,6 +153,11 @@ export function useLogEntries() {
       }
       entries.value = merged;
     } catch (error) {
+      if (current !== generation) return;
+      if (error instanceof Error && "status" in error && error.status === 409) {
+        await load(filters);
+        return;
+      }
       console.log({ error });
     }
   }

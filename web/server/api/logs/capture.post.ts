@@ -59,6 +59,7 @@ export default defineEventHandler(async (event) => {
       mode: "always",
       durationMs: null,
     });
+    if (started.retired) throw createError({ statusCode: 404, statusMessage: "Agent not found" });
     if (started.conflict) throw createError({ statusCode: 409, statusMessage: "This source is already being captured" });
     if (!started.session) throw createError({ statusCode: 403, statusMessage: "The host revoked this grant" });
     await audit({ event: "log-capture-started", actor, system, source: id, mode: "always" });
@@ -82,6 +83,7 @@ export default defineEventHandler(async (event) => {
     mode: "debug",
     durationMs: minutes * 60_000,
   });
+  if (started.retired) throw createError({ statusCode: 404, statusMessage: "Agent not found" });
   if (started.conflict) throw createError({ statusCode: 409, statusMessage: "This source is already being captured" });
   if (!started.session) throw createError({ statusCode: 403, statusMessage: "The host revoked this grant" });
   await audit({ event: "log-capture-started", actor, system, source: id, mode: "debug", minutes });

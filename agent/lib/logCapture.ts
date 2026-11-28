@@ -28,11 +28,12 @@ import { type CaptureReport, MAX_SESSION_MS, type Policy, type SourceKind } from
 export type CaptureSession = {
   source: string;
   session: string;
-  runId?: string;
-  runStartedAt?: number;
   grant: string;
   mode?: "debug" | "always";
   startedAt: number;
+  /** After purge, transport IDs rotate without extending the original run. */
+  runId?: string;
+  runStartedAt?: number;
   until: number | null;
   leaseUntil?: number;
 };
@@ -77,7 +78,7 @@ export type LogCaptureOptions = {
 
 export type LogCapture = {
   /** Applies the server's sessions under the current local policy; starts and stops readers. */
-  reconcile(sessions: CaptureSession[], policy: Policy): void;
+  reconcile(sessions: CaptureSession[], policy: Policy, authoritative?: boolean): void;
   /** Applied state of every session being captured, for the sync body. */
   reports(): CaptureReport[];
   stop(): Promise<void>;
@@ -311,7 +312,9 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
     const checkpointLeaseExpired = saved !== undefined && saved.leaseUntil <= Date.now();
     const checkpoint = checkpointLeaseExpired ? undefined : saved?.position;
     const resumedAfterGap = afterExpiredLease || checkpointLeaseExpired;
-    const startAtMs = resumedAfterGap ? Date.now() : session.startedAt;
+    // Purge opens a new reader at the local tail rather than trusting a
+    // cross-host clock comparison or replaying under the old checkpoint.
+    const startAtMs = resumedAfterGap || (session.runId && !checkpoint) ? Date.now() : session.startedAt;
     const reader: Reader = {
       session,
       kind,
@@ -465,8 +468,14 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
       inflight = null;
       retryMs = 0;
       acknowledge(batch);
-    } else if (response.status === 409) {
-      // Stopped, expired or revoked on the server: stop at once and keep nothing.
+    } else if (response.status === 507) {
+      // No durable acknowledgement. Discard this upload without advancing
+      // its persisted checkpoint; do not stall other readers with retries.
+      inflight = null;
+      retryMs = 0;
+      acknowledge({ ...batch, checkpoint: null, dropped: 0, gap: null });
+    } else if (response.status === 409 || response.status === 401) {
+      // Stopped, expired or revoked: stop at once and discard queued output.
       end(batch.reader, "rejected by server");
     } else if (response.status === 400 || response.status === 413) {
       log.warn("log batch rejected as invalid; dropping it", { status: response.status, records: batch.count });
@@ -497,7 +506,7 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
   }
 
   return {
-    reconcile(sessions, policy) {
+    reconcile(sessions, policy, authoritative = false) {
       if (stopped) return;
       const now = Date.now();
       const wanted = new Map<string, { session: CaptureSession; kind: SourceKind; target: string; deadline: number; leaseUntil: number }>();
@@ -519,7 +528,7 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
         } else {
           const maxMs = MAX_SESSION_MS[exposure];
           if (!maxMs || session.until === null) continue;
-          deadline = Math.min(session.until, session.startedAt + maxMs);
+          deadline = Math.min(session.until, (session.runStartedAt ?? session.startedAt) + maxMs);
         }
         if (deadline <= now) continue;
         const rawLease = typeof session.leaseUntil === "number" ? session.leaseUntil : now + MAX_LEASE_MS;
@@ -539,6 +548,9 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
           start(want.session, want.kind, want.target, want.deadline, want.leaseUntil);
         }
       }
+      // Before first sync, an empty local view says nothing about the
+      // previous process's checkpoint or which server sessions still exist.
+      if (authoritative && Object.keys(checkpoints).some((id) => !readers.has(id))) saveCheckpoints();
     },
     reports() {
       return [...readers.values()].map((reader) => reader.report);

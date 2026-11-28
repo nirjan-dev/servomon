@@ -137,14 +137,28 @@ function storage() {
   return useStorage<StoredInventory>("logSources");
 }
 
+// Serialize inventory replacement with deletion so a file write already in
+// flight cannot recreate an inventory after system erasure.
+const inventoryWrites = new Map<string, Promise<unknown>>();
+async function writeInventory<T>(system: string, write: () => Promise<T>): Promise<T> {
+  const next = Promise.resolve(inventoryWrites.get(system)).catch(() => {}).then(write);
+  inventoryWrites.set(system, next);
+  try {
+    return await next;
+  } finally {
+    if (inventoryWrites.get(system) === next) inventoryWrites.delete(system);
+  }
+}
+
 /** Replaces the inventory of the agent's own system. Returns the sync time, or null if the enrollment is gone. */
 export async function saveInventory(agent: AgentPrincipal, inventory: InventorySync): Promise<number | null> {
-  // A request authenticated just before its agent was removed must not recreate data.
-  if (!(await getAgent(agent.agentId))) return null;
-  const syncedAt = Date.now();
-  const { captures: _captures, ...stored } = inventory;
-  await storage().setItem(agent.system, { ...stored, agentId: agent.agentId, system: agent.system, syncedAt });
-  return syncedAt;
+  return writeInventory(agent.system, async () => {
+    if (!(await getAgent(agent.agentId))) return null;
+    const syncedAt = Date.now();
+    const { captures: _captures, ...stored } = inventory;
+    await storage().setItem(agent.system, { ...stored, agentId: agent.agentId, system: agent.system, syncedAt });
+    return syncedAt;
+  });
 }
 
 type CurrentSource = SyncedSource & { agentId: string; reviewDestination?: string };
@@ -264,5 +278,5 @@ export async function listCatalog(): Promise<CatalogSystem[]> {
 }
 
 export async function deleteInventory(system: string): Promise<void> {
-  if (await storage().hasItem(system)) await storage().removeItem(system);
+  await writeInventory(system, () => storage().removeItem(system));
 }

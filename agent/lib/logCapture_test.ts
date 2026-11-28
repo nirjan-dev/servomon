@@ -201,6 +201,60 @@ Deno.test("a retried upload reuses its batch ID, and a server rejection stops th
   });
 });
 
+Deno.test("disk pressure discards one batch without retrying, then fresh uploads recover", async () => {
+  await withHost(async (host) => {
+    assertEquals((await cli(host, ["share", sourceId(PROXY_ID), "--timed-only"])).code, 0);
+    let pressure = true;
+    const daemon = startDaemon(host, {
+      sessions: sessionFor(PROXY_ID, Date.now(), 60_000),
+      batchStatus: () => pressure ? 507 : 200,
+    });
+    try {
+      await waitForStream(host, daemon, PROXY_ID);
+      await host.engine.emit(PROXY_ID, "stdout", ["discard while full\n"], nsAt(Date.now()));
+      await daemon.waitFor(() => daemon.uploads.length === 1, "server refuses the first batch");
+      pressure = false;
+      await host.engine.emit(PROXY_ID, "stdout", ["collected after recovery\n"], nsAt(Date.now()));
+      await daemon.waitFor(() => daemon.uploads.length === 2, "a fresh batch reaches the recovered server");
+      assertEquals(daemon.uploads.length, 2);
+      assert(daemon.uploads[1].batch !== daemon.uploads[0].batch);
+      assertEquals(daemon.uploads[1].records.map((r) => r.message), ["collected after recovery"]);
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
+Deno.test("purge transport rotation opens Docker at the live tail and cannot replay older records", async () => {
+  await withHost(async (host) => {
+    const source = sourceId(PROXY_ID);
+    assertEquals((await cli(host, ["share", source, "--timed-only"])).code, 0);
+    const startedAt = Date.now() - 10_000;
+    const rotated = "22222222-2222-4222-8222-222222222222";
+    await host.engine.emit(PROXY_ID, "stdout", ["before purge\n"], nsAt(startedAt + 2_000));
+    const daemon = startDaemon(host, {
+      sessions: (sync) => {
+        const grant = grantOf(sync, source);
+        return grant ? [{
+          source, grant, session: rotated, runId: SESSION, runStartedAt: startedAt,
+          // This earlier server-clock value must not reopen erased host history.
+          startedAt: startedAt + 1_000, until: startedAt + 60_000,
+        }] : [];
+      },
+    });
+    try {
+      await waitForStream(host, daemon, PROXY_ID);
+      assert(Number(host.engine.logRequests.at(-1)!.since) > (startedAt + 2_000) / 1_000);
+      await host.engine.emit(PROXY_ID, "stdout", ["after purge\n"], nsAt(Date.now() + 1));
+      await daemon.waitFor(() => accepted(daemon).length > 0, "fresh evidence reaches the server");
+      assertEquals(accepted(daemon).map((r) => r.message), ["after purge"]);
+      assertEquals(daemon.uploads[0].session, rotated);
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
 Deno.test("logs remove stops a running capture locally, while the server still lists the session", async () => {
   await withHost(async (host) => {
     assertEquals((await cli(host, ["share", sourceId(PROXY_ID), "--timed-only"])).code, 0);

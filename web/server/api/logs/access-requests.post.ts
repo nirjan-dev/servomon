@@ -26,6 +26,7 @@ export default defineEventHandler(async (event) => {
   const code = randomBytes(16).toString("hex");
   const scope = { system, source, destination, agentId: target.agentId, request: randomUUID() };
   const result = await logStore.createAccess({ ...scope, codeHash: hashReviewCode(code) });
+  if (result.status === "retired") throw createError({ statusCode: 404, statusMessage: "Agent not found" });
   if (result.status === "conflict") throw createError({ statusCode: 409, statusMessage: "An access request or grant already exists for this source" });
   if (result.status !== "created") throw createError({ statusCode: 429, statusMessage: "Too many log access requests; try again after a request expires" });
   await auditLogAccess("log-access-requested", { ...scope, operator: operator.username });

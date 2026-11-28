@@ -4,7 +4,7 @@ import { getAgent } from "../../utils/agentStore";
 import { sendAlert } from "../../utils/alerts";
 import type { AgentPrincipal } from "../../utils/auth";
 import { SOURCE_ID } from "../../utils/logSources";
-import { LogStoreBusy, logStore } from "../../utils/logStore";
+import { LogStoragePressure, LogStoreBusy, logStore } from "../../utils/logStore";
 import { getSystemConfig } from "../../utils/metricsStore";
 
 // Agent-only (middleware): one bounded batch of records captured for an
@@ -97,12 +97,17 @@ export default defineEventHandler(async (event) => {
     throw error;
   }
   if (result.status === "inactive") throw createError({ statusCode: 409, statusMessage: "Capture session is not active" });
-  if (result.notification) {
+  if (result.status === "pressure") throw new LogStoragePressure(result.pressure);
+  if (result.status === "accepted" && result.notification) {
     const { system, rule, count } = result.notification;
     // Reservation committed with log evidence. Delivery is best effort, off
     // the ACK path; retries never dispatch an already committed reservation.
     event.waitUntil(sendAlert(system, `Critical logs on ${system}: ${ATTENTION_REASON[rule]} (${count} ${count === 1 ? "event" : "events"})`, { criticalLogs: true }));
   }
   setHeader(event, "Cache-Control", "no-store");
-  return { accepted: result.accepted, duplicate: result.status === "duplicate" };
+  return {
+    accepted: result.accepted,
+    duplicate: result.status === "duplicate",
+    ...(result.status === "accepted" && result.storageDropped > 0 ? { storageDropped: result.storageDropped } : {}),
+  };
 });
