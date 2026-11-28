@@ -318,8 +318,9 @@ export function terminal(host: Host, args: string[]): Terminal {
 
 export type SyncBody = {
   revision: number;
+  reviewDestination?: string;
   coverage: unknown;
-  sources: { id: string; kind?: string; name?: string; state?: string; access: string; grant?: string }[];
+  sources: { id: string; kind?: string; name?: string; state?: string; access: string; grant?: string; approval?: string }[];
   captures: { session: string; state: string; reason?: string }[];
 };
 export type SyncRequest = { authorization: string | null; body: SyncBody };
@@ -349,12 +350,14 @@ export type DaemonOptions = {
   failSyncs?: number;
   /** Sessions the fake server returns on each sync. */
   sessions?: (sync: SyncBody) => CaptureSession[];
+  review?: (request: Request) => Response | Promise<Response>;
   attentionPositions?: boolean;
   /** HTTP status for an upload; default 200. Every upload is recorded either way. */
   batchStatus?: (body: BatchBody, attempt: number) => number;
 };
 
 export type Daemon = {
+  serverUrl: string;
   syncs: SyncRequest[];
   /** Every upload attempt, including retries and rejected ones. */
   uploads: BatchBody[];
@@ -377,6 +380,7 @@ export function startDaemon(host: Host, options: DaemonOptions = {}): Daemon {
   let failuresLeft = options.failSyncs ?? 0;
   const server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async (req) => {
     const path = new URL(req.url).pathname;
+    if (path === "/api/logs/access-review" && req.method === "POST" && options.review) return await options.review(req);
     if (path === "/api/logs/sync" && req.method === "POST") {
       const body: SyncBody = await req.json();
       if (failuresLeft > 0) {
@@ -403,6 +407,7 @@ export function startDaemon(host: Host, options: DaemonOptions = {}): Daemon {
     await req.body?.cancel();
     return new Response(null, { status: path === "/api/metrics" ? 200 : 503 });
   });
+  const serverUrl = `http://127.0.0.1:${server.addr.port}`;
   const probe = Deno.listen({ hostname: "127.0.0.1", port: 0 });
   const localPort = (probe.addr as Deno.NetAddr).port;
   probe.close();
@@ -413,7 +418,7 @@ export function startDaemon(host: Host, options: DaemonOptions = {}): Daemon {
       ...inheritedEnv(),
       PATH: `${host.bin}:/usr/bin:/bin`,
       DOCKER_SOCKET: host.socket,
-      SERVER_URL: `http://127.0.0.1:${server.addr.port}`,
+      SERVER_URL: serverUrl,
       AGENT_TOKEN: "agent-token-for-test",
       NAME: "test-host",
       PORT: String(localPort),
@@ -433,6 +438,7 @@ export function startDaemon(host: Host, options: DaemonOptions = {}): Daemon {
     throw new Error(`timed out: ${message}`);
   }
   return {
+    serverUrl,
     syncs,
     uploads,
     waitFor,

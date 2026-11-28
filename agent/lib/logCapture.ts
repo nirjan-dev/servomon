@@ -18,14 +18,18 @@
 // when the engine replays the boundary in order (best effort).
 
 import { log } from "../../shared/lib/log.ts";
+import { SESSION_APPROVAL_MS } from "../../shared/lib/logAccess.ts";
 import { type DockerLogLine, followDockerLogs, LogStreamError, type LogStreamName } from "./dockerLogs.ts";
 import { followJournalLogs, type JournalLogLine, type JournalRecordMeta } from "./journalLogs.ts";
+import { approvalInScope, type ReviewScope } from "./logReviewScope.ts";
 import { type CaptureReport, MAX_SESSION_MS, type Policy, type SourceKind } from "./logSources.ts";
 
 /** A capture session as the server lists it on sync. */
 export type CaptureSession = {
   source: string;
   session: string;
+  runId?: string;
+  runStartedAt?: number;
   grant: string;
   mode?: "debug" | "always";
   startedAt: number;
@@ -67,6 +71,7 @@ export type LogCaptureOptions = {
   dir: string;
   dockerSocket: string;
   timeoutMs: number;
+  reviewScope?: ReviewScope | null;
   /** Whether the server has advertised support for position and catch-up metadata. */
   attentionPositions: () => boolean;
   /** Called when a session's applied state changes, so the next sync reports it promptly. */
@@ -446,6 +451,7 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
     try {
       response = await fetch(options.url, {
         method: "POST",
+        redirect: "error",
         headers: { authorization: `Bearer ${options.token}`, "content-type": "application/json" },
         body: batch.body,
         client,
@@ -509,14 +515,20 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
       for (const id of finished) if (!sessions.some((s) => s.session === id)) finished.delete(id);
       for (const session of sessions) {
         const entry = policy.sources[session.source];
-        if (!entry || entry.grant !== session.grant) continue;
+        if (!entry) continue;
+        const approval = entry.exposure === "list" ? approvalInScope(entry.approval, options.reviewScope) : undefined;
+        if ((approval?.request ?? entry.grant) !== session.grant) continue;
         const mode = session.mode ?? (session.until === null ? "always" : "debug");
         let deadline: number;
-        if (mode === "always") {
-          if (entry.exposure !== "capture") continue;
+        const exposure = approval?.decision === "reusable" ? "capture" : entry.exposure;
+        if (approval?.decision === "session") {
+          if (mode !== "debug" || session.until === null || (session.runId ?? session.session) !== approval.request) continue;
+          deadline = Math.min(approval.deadline, session.until, (session.runStartedAt ?? session.startedAt) + SESSION_APPROVAL_MS);
+        } else if (mode === "always") {
+          if (exposure !== "capture") continue;
           deadline = Number.POSITIVE_INFINITY;
         } else {
-          const maxMs = MAX_SESSION_MS[entry.exposure];
+          const maxMs = MAX_SESSION_MS[exposure];
           if (!maxMs || session.until === null) continue;
           deadline = Math.min(session.until, (session.runStartedAt ?? session.startedAt) + maxMs);
         }

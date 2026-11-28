@@ -85,7 +85,7 @@ export default defineNuxtConfig({
     enabled: true,
     // Outer gate only: exempts paths where non-Basic credentials are valid.
     // server/middleware/10-api-auth.ts is authoritative for every route.
-    allowedRoutes: ["^/api/metrics", "^/api/ws-ticket", "^/api/ws", "^/api/enroll/", "^/api/logs/(sync|batch)$"],
+    allowedRoutes: ["^/api/metrics", "^/api/ws-ticket", "^/api/ws", "^/api/enroll/", "^/api/logs/(sync|batch|access-review)$"],
   },
   app: {
     head: {

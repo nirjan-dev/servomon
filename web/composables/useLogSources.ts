@@ -49,9 +49,17 @@ export type LogSource = {
   name: string;
   state: LogSourceState;
   access: LogSourceAccess;
+  requestDestination: string | null;
+  requestEnrollment: string | null;
+  accessRequest: {
+    status: "pending" | "approved-session" | "approved-reusable" | "denied" | "expired" | "revoked";
+    expiresAt: number;
+    until: number | null;
+    active: boolean;
+  } | null;
   /** Debug durations (minutes) the host grant allows; empty when capture is not permitted. */
   debugMinutes: number[];
-  /** True only when the host grant permits continuous Always capture (`--allow-capture`). */
+  /** True only when the host grant permits continuous Always capture. */
   allowAlways: boolean;
   capture: LogCapture | null;
   /** Dashboard stop took effect on the server and is waiting for the host's next sync confirmation. */

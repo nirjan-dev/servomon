@@ -146,6 +146,26 @@ db.exec(`
   ) WITHOUT ROWID;
 
 `);
+db.exec(`
+  CREATE TABLE IF NOT EXISTS log_access_requests (
+    agent_id TEXT NOT NULL,
+    system TEXT NOT NULL,
+    source TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    code_hash TEXT UNIQUE,
+    state TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    until INTEGER,
+    activated INTEGER NOT NULL DEFAULT 0,
+    changed_at INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, source)
+  );
+  CREATE INDEX IF NOT EXISTS log_access_pending ON log_access_requests (state, expires_at, agent_id);
+  CREATE INDEX IF NOT EXISTS log_access_system ON log_access_requests (system);
+`);
+const ACCESS_REQUEST_MS = 10 * 60_000;
+const ACCESS_RETENTION_MS = 24 * 60 * 60_000;
 const LEASE_MS = 60_000;
 const ATTENTION_QUIET_MS = 15 * 60_000;
 const ATTENTION_FRESH_MS = 60_000;
@@ -291,14 +311,6 @@ function clearPressure(system, source) {
   }
 }
 
-// These tables can be installed by later log-store features. Erasure owns
-// their lifecycle regardless of which migrations are present on this disk.
-function deleteOptional(table, system, source) {
-  if (!hasTable.get(table)) return;
-  if (source == null) db.prepare(`DELETE FROM ${table} WHERE system = ?`).run(system);
-  else db.prepare(`DELETE FROM ${table} WHERE system = ? AND source = ?`).run(system, source);
-}
-
 const ACTIVE = "ended_at IS NULL AND (until IS NULL OR until > ?)";
 
 function session(row) {
@@ -321,6 +333,20 @@ function session(row) {
     replacedBy: row.replaced_by ?? null,
     applied: row.applied ?? "pending",
     reason: row.applied_reason ?? null,
+  };
+}
+
+function accessState(row, now) {
+  if (row.state === "approved-session") return row.until <= now ? "expired" : row.state;
+  if ((row.state === "pending" || (row.state === "approved-reusable" && !row.activated)) && row.expires_at <= now) return "expired";
+  return row.state;
+}
+
+function accessStatus(row, now) {
+  const status = accessState(row, now);
+  return {
+    source: row.source, status, destination: row.destination, expiresAt: row.expires_at,
+    until: row.until, active: row.activated === 1 && status !== "expired" && status !== "revoked",
   };
 }
 
@@ -443,6 +469,27 @@ const statements = {
   deleteBatches: db.prepare("DELETE FROM batches WHERE session IN (SELECT id FROM sessions WHERE system = ?)"),
   deleteSessions: db.prepare("DELETE FROM sessions WHERE system = ?"),
   deleteGaps: db.prepare("DELETE FROM gaps WHERE system = ?"),
+  deleteAccessOfSystem: db.prepare("DELETE FROM log_access_requests WHERE system = ?"),
+  deleteAccessOfAgent: db.prepare("DELETE FROM log_access_requests WHERE agent_id = ?"),
+  accessOfAgent: db.prepare("SELECT * FROM log_access_requests WHERE agent_id = ?"),
+  accessOfSource: db.prepare("SELECT * FROM log_access_requests WHERE agent_id = ? AND source = ?"),
+  accessByCode: db.prepare("SELECT * FROM log_access_requests WHERE code_hash = ? AND agent_id = ?"),
+  pendingAccess: db.prepare("SELECT count(*) AS count FROM log_access_requests WHERE state = 'pending' AND expires_at > ?"),
+  pendingOfAgent: db.prepare("SELECT count(*) AS count FROM log_access_requests WHERE state = 'pending' AND expires_at > ? AND agent_id = ?"),
+  accessCount: db.prepare("SELECT count(*) AS count FROM log_access_requests"),
+  putAccess: db.prepare(
+    `INSERT OR REPLACE INTO log_access_requests (agent_id, system, source, request_id, destination, code_hash, state, expires_at, changed_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+  ),
+  decideAccess: db.prepare("UPDATE log_access_requests SET state = ?, code_hash = NULL, until = ?, changed_at = ? WHERE agent_id = ? AND source = ?"),
+  activateAccess: db.prepare("UPDATE log_access_requests SET activated = 1 WHERE agent_id = ? AND source = ?"),
+  expireAccess: db.prepare(
+    `DELETE FROM log_access_requests WHERE rowid IN (
+      SELECT rowid FROM log_access_requests
+      WHERE (state <> 'approved-reusable' OR activated = 0) AND max(changed_at, expires_at, coalesce(until, 0)) <= ?
+      LIMIT ?
+    )`,
+  ),
 };
 
 const eviction = new Map();
@@ -538,9 +585,14 @@ function admit(a) {
 }
 
 const attentionEvidence = ["attention_groups", "attention_positions"];
-const systemPolicies = ["attention_formats", "attention_notifications", "log_access_requests"];
+const attentionTables = [...attentionEvidence, "attention_formats", "attention_notifications"];
 
 const attention = {
+  hasSource: db.prepare(`SELECT 1 FROM attention_groups WHERE system = ? AND source = ?
+    UNION ALL SELECT 1 FROM attention_positions WHERE system = ? AND source = ? LIMIT 1`),
+  purgeSource: attentionEvidence.map((table) => db.prepare(`DELETE FROM ${table} WHERE system = ? AND source = ?`)),
+  deleteSystem: attentionTables.map((table) => db.prepare(`DELETE FROM ${table} WHERE system = ?`)),
+  deleteFormatsOfAgent: db.prepare("DELETE FROM attention_formats WHERE agent_id = ?"),
   position: db.prepare(
     "INSERT OR IGNORE INTO attention_positions (agent_id, system, source, position, received_at) VALUES (?, ?, ?, ?, ?)",
   ),
@@ -667,11 +719,57 @@ const ops = {
     return null;
   },
 
+  createAccess(a) {
+    if (statements.retired.get(a.agentId)) return { status: "retired" };
+    return transaction(() => {
+      const row = statements.accessOfSource.get(a.agentId, a.source);
+      if (row && ["pending", "approved-session", "approved-reusable"].includes(accessState(row, a.now))) return { status: "conflict" };
+      if (statements.pendingOfAgent.get(a.now, a.agentId).count >= 5 ||
+          statements.pendingAccess.get(a.now).count >= 100 ||
+          (!row && statements.accessCount.get().count >= 10_000)) return { status: "limit" };
+      const expiresAt = a.now + ACCESS_REQUEST_MS;
+      statements.putAccess.run(a.agentId, a.system, a.source, a.request, a.destination, a.codeHash, expiresAt, a.now);
+      return { status: "created", expiresAt };
+    });
+  },
+
+  readAccess(a) {
+    const row = statements.accessByCode.get(a.codeHash, a.agentId);
+    return row ? { ...accessStatus(row, a.now), request: row.request_id, system: row.system } : null;
+  },
+
+  decideAccess(a) {
+    return transaction(() => {
+      const row = statements.accessByCode.get(a.codeHash, a.agentId);
+      if (!row || row.request_id !== a.request || row.expires_at <= a.now) return null;
+      const until = a.decision === "session" ? a.now + a.durationMs : null;
+      const state = a.decision === "deny" ? "denied" : `approved-${a.decision}`;
+      statements.decideAccess.run(state, until, a.now, a.agentId, row.source);
+      return { until, now: a.now };
+    });
+  },
+
+  listAccess(a) {
+    return a.agentIds.flatMap((agentId) => statements.accessOfAgent.all(agentId).map((row) => ({
+      agentId, ...accessStatus(row, a.now),
+    })));
+  },
+
+  reusableAccess(a) {
+    const row = statements.accessOfSource.get(a.agentId, a.source);
+    return row?.state === "approved-reusable" && row.activated === 1 &&
+      row.destination === a.destination && row.request_id === a.approval ? row.request_id : null;
+  },
+
   /** Starts a session unless the source already has an active one. */
   startSession(a) {
     if (statements.retired.get(a.agentId)) return { retired: true };
     admit(a);
     return transaction(() => {
+      if (a.reviewed) {
+        const grant = ops.reusableAccess({ ...a, approval: a.grant });
+        if (!grant) return { conflict: false, session: null };
+      }
       statements.expirePastDeadline.run(a.agentId, a.now);
       const active = statements.activeFor.get(a.agentId, a.source, a.now);
       if (active) return { conflict: true, session: session(active) };
@@ -701,16 +799,39 @@ const ops = {
    * had lapsed before this sync.
    */
   syncSessions(a) {
-    if (statements.retired.get(a.agentId)) return [];
+    if (statements.retired.get(a.agentId)) return { sessions: [], revoked: [], retired: true };
     admit(a);
     return transaction(() => {
       statements.expirePastDeadline.run(a.agentId, a.now);
       const sources = new Map((a.sources ?? []).map((s) => [s.id, s]));
       const grants = new Map(a.grants);
+      const reported = a.captures ? new Map(a.captures.map((c) => [c.session, c])) : null;
+      const reviewed = new Map();
+      const ready = [];
+      const revoked = [];
+      if (a.sources) {
+        for (const row of statements.accessOfAgent.all(a.agentId)) {
+          const state = accessState(row, a.now);
+          if (state !== "approved-session" && state !== "approved-reusable") continue;
+          const source = sources.get(row.source);
+          const matches = source?.access === "list" && source.approval === row.request_id && a.reviewDestination === row.destination;
+          if (!matches) {
+            if (row.activated) {
+              statements.decideAccess.run("revoked", row.until, a.now, a.agentId, row.source);
+              revoked.push({ system: row.system, source: row.source, destination: row.destination, request: row.request_id });
+            }
+            continue;
+          }
+          grants.set(row.source, row.request_id);
+          reviewed.set(row.source, state);
+          if (row.activated || source.state === "missing" || source.state === "unknown") continue;
+          if (state === "approved-reusable") statements.activateAccess.run(a.agentId, row.source);
+          else ready.push({ row, source });
+        }
+      }
       for (const { source, grant_id: grant } of attention.formats.all(a.agentId)) {
         if (grants.get(source) !== grant) attention.removeFormat.run(a.agentId, source);
       }
-      const reported = a.captures ? new Map(a.captures.map((c) => [c.session, c])) : null;
 
       for (const ended of statements.unconfirmedOfAgent.all(a.agentId)) {
         if (!reported || !reported.has(ended.id)) {
@@ -743,7 +864,8 @@ const ops = {
           statements.endSession.run(a.now, reason, stillRunning ? 0 : 1, replacement, row.id);
           continue;
         }
-        if (grants.get(row.source) !== row.grant_id || (row.mode === "always" && synced?.access !== "capture")) {
+        if (grants.get(row.source) !== row.grant_id ||
+            (row.mode === "always" && synced?.access !== "capture" && reviewed.get(row.source) !== "approved-reusable")) {
           const stillRunning = reported && reported.has(row.id);
           statements.endSession.run(a.now, "revoked", stillRunning ? 0 : 1, null, row.id);
           continue;
@@ -761,7 +883,14 @@ const ops = {
         row.applied_reason = nextReason;
         active.push(session(row));
       }
-      return active;
+      for (const { row, source } of ready) {
+        if (statements.activeFor.get(a.agentId, row.source, a.now)) continue;
+        statements.insertSession.run(row.request_id, a.agentId, row.system, row.source, source.name, row.request_id,
+          "debug", a.now, row.until, Math.min(row.until, a.now + LEASE_MS));
+        statements.activateAccess.run(a.agentId, row.source);
+        active.push(session(statements.activeFor.get(a.agentId, row.source, a.now)));
+      }
+      return { sessions: active, revoked };
     });
   },
 
@@ -1072,9 +1201,10 @@ const ops = {
       const gaps = Number(statements.expireGaps.run(cutoff, a.limit).changes);
       const purges = Number(statements.expirePurges.run(cutoff, a.limit).changes);
       const retired = Number(statements.expireRetired.run(cutoff, a.limit).changes);
+      const access = Number(statements.expireAccess.run(a.now - ACCESS_RETENTION_MS, a.limit).changes);
       const groups = Number(attention.expireGroups.run(cutoff, a.limit).changes);
       const positions = Number(attention.expirePositions.run(cutoff, a.limit).changes);
-      return { records: a.limit - room, more: !room || [batches, sessions, gaps, purges, retired, groups, positions].includes(a.limit) };
+      return { records: a.limit - room, more: !room || [batches, sessions, gaps, purges, retired, access, groups, positions].includes(a.limit) };
     });
     if (storage.pressure) checkpoint(diskUsage());
     return result;
@@ -1082,8 +1212,7 @@ const ops = {
 
   purgeSource(a) {
     if (!statements.knownSource.get(a.system, a.source) &&
-        !attentionEvidence.some((table) => hasTable.get(table) &&
-          db.prepare(`SELECT 1 FROM ${table} WHERE system = ? AND source = ? LIMIT 1`).get(a.system, a.source))) {
+        !attention.hasSource.get(a.system, a.source, a.system, a.source)) {
       return { records: 0, continuing: false };
     }
     const result = transaction(() => {
@@ -1092,7 +1221,7 @@ const ops = {
       statements.purgeBatches.run(a.system, a.source);
       statements.purgeGaps.run(a.system, a.source);
       statements.purgeSessions.run(a.system, a.source, a.now);
-      for (const table of attentionEvidence) deleteOptional(table, a.system, a.source);
+      for (const remove of attention.purgeSource) remove.run(a.system, a.source);
       const cursor = statements.nextPurgeCursor.get()?.seq ?? (statements.firstPurgeCursor.run(), 1);
       statements.savePurge.run(a.system, a.source, cursor, a.now);
       // New transport ID fences old envelopes/checkpoints; retain the same
@@ -1108,8 +1237,8 @@ const ops = {
     return transaction(() => {
       statements.retire.run(a.agentId, a.now);
       statements.retireSessions.run(a.now, a.agentId);
-      db.prepare("DELETE FROM attention_formats WHERE agent_id = ?").run(a.agentId);
-      if (hasTable.get("log_access_requests")) db.prepare("DELETE FROM log_access_requests WHERE agent_id = ?").run(a.agentId);
+      attention.deleteFormatsOfAgent.run(a.agentId);
+      statements.deleteAccessOfAgent.run(a.agentId);
       return null;
     });
   },
@@ -1121,7 +1250,8 @@ const ops = {
       statements.deleteSessions.run(a.system);
       statements.deleteGaps.run(a.system);
       statements.deletePurges.run(a.system);
-      for (const table of [...attentionEvidence, ...systemPolicies]) deleteOptional(table, a.system);
+      statements.deleteAccessOfSystem.run(a.system);
+      for (const remove of attention.deleteSystem) remove.run(a.system);
       return { records };
     });
     clearPressure(a.system);

@@ -509,6 +509,7 @@ const emptyText = computed(() => {
               :synced-at="catalogEntry?.syncedAt ?? null"
               @change="(selection) => setCapture(system, selectedSource!, selection)"
               @review-replacement="reviewReplacement"
+              @access-requested="refreshCatalog"
             />
             <span v-else-if="sourceFilter === ALL" class="text-sm text-muted">
               Pick a source to start or stop a capture.{{ lastCheckedText }}

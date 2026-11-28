@@ -14,6 +14,17 @@ export type CaptureMode = "debug" | "always";
 export type AppliedState = "pending" | "reading" | "waiting" | "failed";
 export type SessionEndReason = "stopped" | "expired" | "revoked" | "replaced" | "missing";
 
+export type LogAccessStatus = {
+  status: "pending" | "approved-session" | "approved-reusable" | "denied" | "expired" | "revoked";
+  destination: string;
+  source: string;
+  expiresAt: number;
+  until: number | null;
+  active: boolean;
+};
+type AccessScope = { system: string; source: string; destination: string; request: string };
+export type LogAccessDecision = "session" | "reusable" | "deny";
+
 export type CaptureSession = {
   session: string;
   agentId: string;
@@ -186,16 +197,29 @@ async function request<T>(op: string, args: Record<string, unknown> = {}): Promi
 
 export const logStore = {
   admission: () => request<null>("admission", { maxAgeMs: LOG_MAX_AGE_MS }),
+  createAccess: (args: AccessScope & { agentId: string; codeHash: string }) =>
+    request<{ status: "created"; expiresAt: number } | { status: "conflict" | "limit" | "retired" }>("createAccess", args),
+  readAccess: (args: { agentId: string; codeHash: string }) =>
+    request<(LogAccessStatus & AccessScope) | null>("readAccess", args),
+  decideAccess: (args: { agentId: string; codeHash: string; request: string; decision: LogAccessDecision; durationMs: number }) =>
+    request<{ now: number; until: number | null } | null>("decideAccess", args),
+  listAccess: (agentIds: string[]) => request<(LogAccessStatus & { agentId: string })[]>("listAccess", { agentIds }),
+  reusableAccess: (args: { agentId: string; source: string; destination: string; approval: string }) =>
+    request<string | null>("reusableAccess", args),
   startSession: (
-    args: Pick<CaptureSession, "agentId" | "system" | "source" | "name" | "grant" | "mode"> & { id: string; durationMs: number | null },
-  ) => request<{ conflict: boolean; session: CaptureSession; retired?: never } | { retired: true }>("startSession", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
+    args: Pick<CaptureSession, "agentId" | "system" | "source" | "name" | "grant" | "mode"> & {
+      id: string; durationMs: number | null; reviewed?: true; destination?: string;
+    },
+  ) => request<{ conflict: boolean; session: CaptureSession | null; retired?: never } | { retired: true }>("startSession", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
   endSession: (args: { agentId: string; source: string; reason: SessionEndReason }) => request<{ ended: boolean }>("endSession", args),
   syncSessions: (args: {
     agentId: string;
-    sources?: { id: string; name: string; state: string; access?: string; replacedBy?: string }[];
+    sources?: { id: string; name: string; state: string; access?: string; approval?: string; replacedBy?: string }[];
+    reviewDestination?: string;
+    now?: number;
     grants: [source: string, grant: string][];
     captures?: { session: string; state: Exclude<AppliedState, "pending">; reason?: string }[];
-  }) => request<CaptureSession[]>("syncSessions", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
+  }) => request<{ sessions: CaptureSession[]; revoked: AccessScope[]; retired?: true }>("syncSessions", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
   activeSessions: (agentIds: string[]) => request<CaptureSession[]>("activeSessions", { agentIds }),
   catalogOverlay: (agents: { agentId: string; system: string }[]) =>
     request<{
