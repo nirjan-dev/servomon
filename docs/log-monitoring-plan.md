@@ -90,6 +90,87 @@ Give **Logs** one sidebar destination with three views: **Browse**, **Sources**,
 4. **Follow by choice.** Start paused on a stable page. **Follow** requests only entries after the last server cursor while visible; stop on pause, navigation or hidden tab. A new-entries indicator lets someone reading older lines stay put. Cap both rows and bytes in the browser. A rotated cursor shows a gap and offers the newest retained page; do not silently splice two histories together.
 5. **Tell quiet from broken.** Show source status, last successful contact, oldest retained time, last drop/gap and whether some search range was not examined. Distinguish no matches, collection off, agent upgrade needed, permission denied, unreadable driver, offline with retained history, and data expired. Example: “No matches in the last 15 min. Docker last checked 24 s ago” is different from “Agent offline since 02:14; showing retained entries.”
 
+### ASCII mockups
+
+**Implementation guidance:** These sketches show what operators need to see and do, not how the screens must look. Reuse the existing Nuxt UI components and Servomon patterns: the dashboard shell and tabs from [system detail](../web/pages/systems/%5Bname%5D.vue), and the `AppPanel`, `UTable` and `UButton` patterns from the [container table](../web/components/ContainerTable.vue). Adapt layout, spacing and controls to the viewport. Preserve the states and actions below; do not build custom widgets or fixed-width layouts to reproduce the ASCII.
+
+#### Browse
+
+```text
+Logs                                         System: nas-01
+-----------------------------------------------------------
+ [Browse]   Sources   Needs attention (1)
+
+ Source:   [backup.service v]      Time: [Last 15 min v]
+ Severity: [All v]                 Find: [______________]
+
+ Collection: Always                Live view: paused [Follow]
+
+ Time       Severity   Message                  Newest first
+ ----------------------------------------------------------
+ 02:14:10   INFO       Retry scheduled in 5 minutes
+ 02:14:08   CRITICAL   Backup failed: target is read-only
+   |
+   |  Source:   backup.service / system journal
+   |  Priority: 2 (critical)
+   |  Message:  Backup failed: cannot write snapshot to
+   |            /mnt/backup. Target filesystem is read-only.
+   |
+   |  [Show surrounding entries]
+   |
+ 02:14:07   WARNING    Destination write check failed
+ 02:14:05   INFO       Starting nightly snapshot
+
+ [Load older entries]
+```
+
+Pausing the viewer keeps the selected entry in place; it does not stop host collection.
+
+#### Sources
+
+```text
+Logs                                        System: nas-01
+----------------------------------------------------------
+ Browse   [Sources]   Needs attention (1)
+
+ Find source: [________________]   Type: [All]
+
+ Source           Host access   Collection       Action
+ ---------------------------------------------------------
+ backup.service   Allowed       Always           Change
+ proxy            Listed only   Off              Request
+ worker           Allowed       Debug: 12m left   Stop now
+ cache            Allowed       Off              Start
+```
+
+`proxy` and `cache` are both Off. Only `cache` can start immediately; `proxy` needs host approval.
+
+#### Needs attention
+
+```text
+Logs                                    Scope: all systems
+-----------------------------------------------------------
+ Browse   Sources   [Needs attention (1)]
+
+ [Unacknowledged]   Acknowledged
+
+ 1 critical group on 1 system
+ ----------------------------------------------------------
+ CRITICAL   backup.service                         nas-01
+
+ Backup failed: target is read-only
+
+ Why flagged    Journal priority 2 (critical)
+ Occurrences    40
+ First seen     02:10:03
+ Last seen      02:14:08
+
+ [View context]                         [Acknowledge]
+ ----------------------------------------------------------
+```
+
+**View context** opens Browse at the occurrence with nearby entries of all severities. **Acknowledge** marks the group reviewed, not recovered; it does not delete logs.
+
 ## What needs attention
 
 Severity is a property of a record. Urgency is a product decision. A hundred copies of one error should never become a hundred pages. Follow the [Google SRE guidance on actionable alerts](https://sre.google/sre-book/monitoring-distributed-systems/).
