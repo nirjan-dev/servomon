@@ -1,0 +1,157 @@
+import { resolve } from "node:path";
+import { Worker } from "node:worker_threads";
+
+// Separate SQLite log store (node:sqlite) under the persistent data root.
+// All database work runs on one worker thread; this module is the bounded
+// request queue in front of it. Every request carries the server's clock.
+
+export const LOG_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const MAX_PENDING = 256;
+
+export type CaptureMode = "debug";
+/** What the agent last reported for a session; `pending` until it reports. */
+export type AppliedState = "pending" | "reading" | "waiting" | "failed";
+
+export type CaptureSession = {
+  session: string;
+  agentId: string;
+  system: string;
+  source: string;
+  name: string;
+  grant: string;
+  mode: CaptureMode;
+  startedAt: number;
+  until: number;
+  applied: AppliedState;
+  reason: string | null;
+};
+
+export type LogStream = "stdout" | "stderr" | "tty";
+export type LogSeverity = "emergency" | "alert" | "critical" | "error" | "warning" | "notice" | "info" | "debug" | "unknown";
+
+export type IngestRecord = {
+  time: number | null;
+  stream: LogStream;
+  severity: LogSeverity;
+  message: string;
+  truncated: boolean;
+  bytes: number;
+};
+
+export type LogEntry = {
+  seq: number;
+  receivedAt: number;
+  time: number | null;
+  source: string;
+  stream: LogStream;
+  severity: LogSeverity;
+  message: string;
+  truncated: boolean;
+};
+
+export type QueryArgs = {
+  system: string;
+  source?: string;
+  from?: number;
+  to?: number;
+  severities?: LogSeverity[];
+  streams?: LogStream[];
+  text?: string;
+  before?: number;
+  after?: number;
+  limit: number;
+};
+
+export type QueryPage = { entries: LogEntry[]; older: number | null; newer: number | null; partial: boolean; newest: number };
+
+export type RetainedSource = { source: string; name: string | null; entries: number; oldest: number; newest: number };
+
+/** The log store is overloaded; callers answer 503 rather than queue without bound. */
+export class LogStoreBusy extends Error {}
+
+type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void };
+
+let worker: Worker | undefined;
+const pending = new Map<number, Pending>();
+let nextId = 0;
+
+function failAll(error: Error) {
+  for (const { reject } of pending.values()) reject(error);
+  pending.clear();
+}
+
+async function ensureWorker(): Promise<Worker> {
+  // Imported lazily: Nitro keeps `raw:` modules out of its import.meta
+  // rewriting, so the source must sit in its own chunk, not the server's.
+  const source = (await import("raw:../workers/logStore.worker.js")).default;
+  if (worker) return worker;
+  const path = resolve(process.env.SERVOMON_DATA_DIR ?? "./data", "logs", "logs.db");
+  const started = new Worker(source, { eval: true, workerData: { path } });
+  started.on("message", ({ id, result, error }: { id: number; result?: unknown; error?: string }) => {
+    const request = pending.get(id);
+    if (!request) return;
+    pending.delete(id);
+    if (error !== undefined) request.reject(new Error(`log store: ${error}`));
+    else request.resolve(result);
+  });
+  started.on("error", (error) => {
+    console.error("[logs] log store worker failed", error.message);
+    if (worker === started) worker = undefined;
+    failAll(new Error("log store unavailable"));
+  });
+  started.on("exit", () => {
+    if (worker === started) worker = undefined;
+    failAll(new Error("log store unavailable"));
+  });
+  worker = started;
+  return started;
+}
+
+async function request<T>(op: string, args: Record<string, unknown> = {}): Promise<T> {
+  if (pending.size >= MAX_PENDING) throw new LogStoreBusy("log store is busy");
+  const id = ++nextId;
+  const { promise, resolve, reject } = Promise.withResolvers<T>();
+  pending.set(id, { resolve: resolve as (value: unknown) => void, reject });
+  const target = await ensureWorker();
+  target.postMessage({ id, op, args: { ...args, now: Date.now() } });
+  return promise;
+}
+
+export const logStore = {
+  startSession: (args: Omit<CaptureSession, "session" | "applied" | "reason" | "startedAt" | "until"> & { id: string; durationMs: number }) =>
+    request<{ conflict: boolean; session: CaptureSession }>("startSession", args),
+  endSession: (args: { agentId: string; source: string; reason: string }) => request<{ ended: boolean }>("endSession", args),
+  syncSessions: (args: {
+    agentId: string;
+    grants: [source: string, grant: string][];
+    captures?: { session: string; state: Exclude<AppliedState, "pending">; reason?: string }[];
+  }) => request<CaptureSession[]>("syncSessions", args),
+  activeSessions: (agentIds: string[]) => request<CaptureSession[]>("activeSessions", { agentIds }),
+  ingest: (args: { agentId: string; batch: string; session: string; source: string; dropped: number; records: IngestRecord[] }) =>
+    request<{ status: "accepted" | "duplicate" | "inactive"; accepted: number }>("ingest", args),
+  query: (args: QueryArgs & { scanLimit: number; maxBytes: number }) =>
+    request<QueryPage>("query", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
+  context: (args: { system: string; around: number; count: number }) =>
+    request<{ entries: LogEntry[]; focus: number | null }>("context", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
+  retained: (system: string) => request<RetainedSource[]>("retained", { system, maxAgeMs: LOG_MAX_AGE_MS }),
+  cleanup: (limit: number) =>
+    request<{ records: number; batches: number; sessions: number; more: boolean }>("cleanup", { limit, maxAgeMs: LOG_MAX_AGE_MS }),
+  deleteSystem: (system: string) => request<{ records: number }>("deleteSystem", { system }),
+  async close(): Promise<void> {
+    if (!worker) return;
+    const closing = worker;
+    await request("close").catch(() => {});
+    await closing.terminate();
+  },
+};
+
+/** Expires rows past the age cap in bounded transactions (at most `rounds` of `limit` rows per table). */
+export async function expireLogs(limit = 5000, rounds = 20): Promise<number> {
+  let removed = 0;
+  for (let round = 0; round < rounds; round++) {
+    const result = await logStore.cleanup(limit);
+    removed += result.records;
+    if (!result.more) break;
+  }
+  return removed;
+}

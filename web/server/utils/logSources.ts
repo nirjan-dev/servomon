@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { AgentPrincipal } from "./auth";
 import { getAgent, listAgents } from "./agentStore";
+import { type AppliedState, type CaptureMode, logStore } from "./logStore";
 
 // Log source catalog: the sources each host's local policy lets Servomon
 // list. Agents replace their system's inventory on every sync; the catalog
@@ -11,8 +12,18 @@ import { getAgent, listAgents } from "./agentStore";
 export const MAX_SYNC_SOURCES = 1000;
 export const MAX_SYNC_BYTES = 512 * 1024;
 
-const DOCKER_SOURCE_ID = /^docker:[A-Za-z0-9:-]{1,128}\/[0-9a-f]{64}$/;
+export const DOCKER_SOURCE_ID = /^docker:[A-Za-z0-9:-]{1,128}\/[0-9a-f]{64}$/;
 const PRINTABLE = /^[^\u0000-\u001f\u007f-\u009f]+$/;
+const GRANT_ID = /^[A-Za-z0-9-]{8,64}$/;
+
+/**
+ * Host exposure: `list` publishes metadata only; `timed` permits Debug
+ * sessions of at most one hour; `capture` permits Debug up to four hours.
+ */
+export type SourceAccess = "list" | "timed" | "capture";
+
+/** Debug durations (minutes) each host grant allows; the server rejects anything else. */
+export const DEBUG_MINUTES: Record<SourceAccess, number[]> = { list: [], timed: [15, 60], capture: [15, 60, 240] };
 
 const sourceSchema = z
   .object({
@@ -20,15 +31,27 @@ const sourceSchema = z
     kind: z.literal("docker"),
     name: z.string().min(1).max(128).regex(PRINTABLE),
     state: z.enum(["created", "running", "paused", "restarting", "removing", "exited", "dead", "missing", "unknown"]),
-    // Host exposure. Hidden sources are never synced; later levels extend this.
-    access: z.literal("list"),
+    // Hidden sources are never synced.
+    access: z.enum(["list", "timed", "capture"]),
+    // Identifies one host grant: sharing again creates a new grant, which starts Off.
+    grant: z.string().regex(GRANT_ID).optional(),
   })
-  .strict();
+  .strict()
+  .refine((source) => (source.access === "list") === (source.grant === undefined), "capture grants carry a grant ID");
 
 const coverageSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("ok") }).strict(),
   z.object({ status: z.literal("unavailable"), reason: z.enum(["denied", "missing", "error"]) }).strict(),
 ]);
+
+/** What the agent is doing for each capture session it knows; agents without capture omit it. */
+const captureSchema = z
+  .object({
+    session: z.string().uuid(),
+    state: z.enum(["reading", "waiting", "failed"]),
+    reason: z.enum(["unsupported", "missing", "denied", "error"]).optional(),
+  })
+  .strict();
 
 export const inventorySyncSchema = z
   .object({
@@ -39,14 +62,27 @@ export const inventorySyncSchema = z
       .array(sourceSchema)
       .max(MAX_SYNC_SOURCES)
       .refine((sources) => new Set(sources.map((s) => s.id)).size === sources.length, "duplicate source id"),
+    captures: z.array(captureSchema).max(MAX_SYNC_SOURCES).optional(),
   })
   .strict();
 
 export type InventorySync = z.infer<typeof inventorySyncSchema>;
-export type CatalogSource = InventorySync["sources"][number];
+type SyncedSource = InventorySync["sources"][number];
 export type SourceCoverage = InventorySync["coverage"];
 
-type StoredInventory = InventorySync & { agentId: string; system: string; syncedAt: number };
+type StoredInventory = Omit<InventorySync, "captures"> & { agentId: string; system: string; syncedAt: number };
+
+/** The capture currently requested for a source; `applied` is what its agent last reported. */
+export type SourceCapture = {
+  session: string;
+  mode: CaptureMode;
+  startedAt: number;
+  until: number;
+  applied: AppliedState;
+  reason: string | null;
+};
+
+export type CatalogSource = Omit<SyncedSource, "grant"> & { debugMinutes: number[]; capture: SourceCapture | null };
 
 /** One system in the operator catalog; `syncedAt: null` means its agent has not synced log sources yet. */
 export type CatalogSystem = {
@@ -65,13 +101,24 @@ export async function saveInventory(agent: AgentPrincipal, inventory: InventoryS
   // A request authenticated just before its agent was removed must not recreate data.
   if (!(await getAgent(agent.agentId))) return null;
   const syncedAt = Date.now();
-  await storage().setItem(agent.system, { ...inventory, agentId: agent.agentId, system: agent.system, syncedAt });
+  const { captures: _captures, ...stored } = inventory;
+  await storage().setItem(agent.system, { ...stored, agentId: agent.agentId, system: agent.system, syncedAt });
   return syncedAt;
 }
 
-/** Every enrolled system with its current enrollment's inventory, sorted by system name. */
+/** The current enrollment's synced source, or null when the system or source is not listed. */
+export async function currentSource(system: string, id: string): Promise<(SyncedSource & { agentId: string }) | null> {
+  const stored = await storage().getItem(system);
+  if (!stored || !(await getAgent(stored.agentId))) return null;
+  const source = stored.sources.find((s) => s.id === id);
+  return source ? { ...source, agentId: stored.agentId } : null;
+}
+
+/** Every enrolled system with its current enrollment's inventory and captures, sorted by system name. */
 export async function listCatalog(): Promise<CatalogSystem[]> {
   const agents = await listAgents();
+  const sessions = await logStore.activeSessions(agents.map((a) => a.agentId));
+  const captureOf = new Map(sessions.map((s) => [`${s.agentId} ${s.source}`, s]));
   const systems = await Promise.all(
     agents.map(async (agent): Promise<CatalogSystem> => {
       const stored = await storage().getItem(agent.system);
@@ -82,7 +129,25 @@ export async function listCatalog(): Promise<CatalogSystem[]> {
         system: agent.system,
         syncedAt: stored.syncedAt,
         coverage: stored.coverage,
-        sources: stored.sources.toSorted((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
+        sources: stored.sources
+          .toSorted((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+          .map(({ grant: _grant, ...source }) => {
+            const session = captureOf.get(`${agent.agentId} ${source.id}`);
+            return {
+              ...source,
+              debugMinutes: DEBUG_MINUTES[source.access],
+              capture: session
+                ? {
+                    session: session.session,
+                    mode: session.mode,
+                    startedAt: session.startedAt,
+                    until: session.until,
+                    applied: session.applied,
+                    reason: session.reason,
+                  }
+                : null,
+            };
+          }),
       };
     }),
   );

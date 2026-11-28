@@ -41,7 +41,7 @@ export default defineNuxtConfig({
     },
     scheduledTasks: {
       "* * * * *": ["metrics:healthcheck"],
-      "*/2 * * * *": ["metrics:cleanup"],
+      "*/2 * * * *": ["metrics:cleanup", "logs:cleanup"],
       "0 * * * *": ["metrics:battery"],
       "0 9 * * *": ["metrics:storage"],
     },
@@ -85,7 +85,7 @@ export default defineNuxtConfig({
     enabled: true,
     // Outer gate only: exempts paths where non-Basic credentials are valid.
     // server/middleware/10-api-auth.ts is authoritative for every route.
-    allowedRoutes: ["^/api/metrics", "^/api/ws-ticket", "^/api/ws", "^/api/enroll/", "^/api/logs/sync$"],
+    allowedRoutes: ["^/api/metrics", "^/api/ws-ticket", "^/api/ws", "^/api/enroll/", "^/api/logs/(sync|batch)$"],
   },
   app: {
     head: {

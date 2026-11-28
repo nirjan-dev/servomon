@@ -4,7 +4,7 @@
 // agents through the public enrollment flow. Each suite gets its own server.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -29,19 +29,23 @@ function freePort() {
 }
 
 /**
- * Starts the production server. Returns { base, dataDir, stop() }.
- * `env` adds or overrides server environment variables. DEBUG_SERVER=1 streams its output.
+ * Starts the production server. Returns { base, dataDir, stop({ keepData }), advanceClock(ms) }.
+ * `env` adds or overrides server environment variables; `dataDir` reuses a previous
+ * run's data (a restart). The server's Date.now runs on a test clock that
+ * `advanceClock` moves forward (the offset persists in dataDir across restarts).
+ * DEBUG_SERVER=1 streams its output.
  */
-export async function startServer({ env = {} } = {}) {
+export async function startServer({ env = {}, dataDir: reuse } = {}) {
   const entry = join(webDir, ".output", "server", "index.mjs");
   await access(entry).catch(() => {
     throw new Error(`built server not found at ${entry}; run 'pnpm build' first`);
   });
-  const dataDir = await mkdtemp(join(tmpdir(), "servomon-test-"));
+  const dataDir = reuse ?? (await mkdtemp(join(tmpdir(), "servomon-test-")));
+  const clockFile = join(dataDir, "clock-offset");
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   let exited = null;
-  const child = spawn(process.execPath, [entry], {
+  const child = spawn(process.execPath, ["--import", join(webDir, "test", "helpers", "clock.mjs"), entry], {
     cwd: dataDir,
     env: {
       ...process.env,
@@ -52,6 +56,7 @@ export async function startServer({ env = {} } = {}) {
       NUXT_BASIC_AUTH_ENABLED: "true",
       NUXT_BASIC_AUTH_USERS: `${OPERATOR.user}:${OPERATOR.pass}`,
       SERVOMON_DATA_DIR: join(dataDir, "data"),
+      SERVOMON_TEST_CLOCK_FILE: clockFile,
       ...env,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -81,7 +86,13 @@ export async function startServer({ env = {} } = {}) {
   return {
     base,
     dataDir,
-    async stop() {
+    async advanceClock(ms) {
+      const current = Number(await readFile(clockFile, "utf8").catch(() => "0")) || 0;
+      await writeFile(clockFile, String(current + ms));
+      // The server rereads the offset at most every 50 ms.
+      await sleep(120);
+    },
+    async stop({ keepData = false } = {}) {
       if (!exited) {
         child.kill("SIGTERM");
         await new Promise((resolve) => {
@@ -95,7 +106,7 @@ export async function startServer({ env = {} } = {}) {
           });
         });
       }
-      await rm(dataDir, { recursive: true, force: true });
+      if (!keepData) await rm(dataDir, { recursive: true, force: true });
     },
   };
 }
