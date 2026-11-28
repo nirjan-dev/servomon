@@ -12,6 +12,7 @@
 
 import { EngineError, type EngineFailure, engineGetJson } from "./dockerEngine.ts";
 import { approvalInScope, type HostApproval, type ReviewScope } from "./logReviewScope.ts";
+import { activeProtectedGrant, restrictedProfile, revokeProtectedGrant } from "./protectedLogs.ts";
 
 export type SourceKind = "docker" | "journal";
 /**
@@ -38,6 +39,7 @@ export type Candidate = {
   state: SourceState;
   engine: string;
   containerId: string;
+  protected?: true;
 };
 
 export type KindCoverage = { status: "ok" } | { status: "unavailable"; reason: EngineFailure; detail: string };
@@ -59,6 +61,7 @@ export type PolicyEntry = {
   grant?: string;
   /** A reviewed grant overlays list-only exposure and never changes that base level. */
   approval?: HostApproval;
+  protected?: true;
   updatedAt: number;
 };
 
@@ -253,8 +256,16 @@ export async function scanJournal(): Promise<{ journal: KindCoverage; sources: C
 }
 
 export async function scanAll(socket: string): Promise<Scan> {
-  const [d, j] = await Promise.all([scanDocker(socket), scanJournal()]);
-  const sources = [...d.sources, ...j.sources];
+  const restrictedDocker = {
+    docker: { status: "unavailable", reason: "denied", detail: "restricted profile has no direct Docker access" },
+    sources: [],
+  } as const;
+  const restricted = restrictedProfile();
+  const [d, j] = await Promise.all([restricted ? restrictedDocker : scanDocker(socket), scanJournal()]);
+  const visibleJournal = restricted ? j.sources.filter((source) => source.containerId !== "kernel").map((source): Candidate => ({
+    ...source, protected: true,
+  })) : j.sources;
+  const sources = [...d.sources, ...visibleJournal];
   sources.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   return { docker: d.docker, journal: j.journal, sources };
 }
@@ -290,6 +301,7 @@ export type ExposureChange = {
   containerId: string;
   name: string;
   from: Exposure;
+  protected?: true;
   to: Exposure;
 };
 
@@ -303,6 +315,7 @@ export function changeFor(candidate: Candidate | PolicyEntry & { id: string }, f
     engine: candidate.engine,
     containerId: candidate.containerId,
     name: candidate.name,
+    ...(candidate.protected ? { protected: true as const } : {}),
     from,
     to,
   };
@@ -363,10 +376,10 @@ export async function applyChanges(
     const current = new Map<string, Candidate>();
     if (widening.length) {
       const scan = await rescan();
-      if (widening.some((c) => c.kind === "docker") && scan.docker.status !== "ok") {
+      if (widening.some((c) => c.kind === "docker" && !c.protected) && scan.docker.status !== "ok") {
         throw new PolicyConflict(`cannot re-check Docker sources: ${scan.docker.detail}`);
       }
-      if (widening.some((c) => c.kind === "journal") && scan.journal.status !== "ok" && !scan.sources.some((s) => s.kind === "journal")) {
+      if (widening.some((c) => c.kind === "journal" && !c.protected) && scan.journal.status !== "ok" && !scan.sources.some((s) => s.kind === "journal")) {
         throw new PolicyConflict(`cannot re-check journal sources: ${scan.journal.detail}`);
       }
       for (const source of scan.sources) current.set(source.id, source);
@@ -375,6 +388,15 @@ export async function applyChanges(
       if (!current.has(change.id)) {
         throw new PolicyConflict(`${change.name} (${change.id}) is no longer on this ${change.kind === "docker" ? "engine" : "host"}`);
       }
+      if (current.get(change.id)?.protected && change.to !== "list") {
+        throw new PolicyConflict("protected output requires a local dashboard request review; first share the source as list-only");
+      }
+    }
+    const withdrawals = changes.filter((change) => policy.sources[change.id]?.approval?.handle);
+    if (withdrawals.length > 1) throw new PolicyConflict("withdraw one protected content grant at a time");
+    if (withdrawals.length) {
+      const { id } = withdrawals[0];
+      await revokeProtectedGrant(id, policy.sources[id]);
     }
     const now = Date.now();
     for (const change of changes) {
@@ -383,6 +405,7 @@ export async function applyChanges(
         engine: change.engine,
         containerId: change.containerId,
         name: current.get(change.id)?.name ?? change.name,
+        ...((current.get(change.id)?.protected ?? change.protected) ? { protected: true as const } : {}),
         exposure: change.to,
         ...(MAX_SESSION_MS[change.to] ? { grant: crypto.randomUUID() } : {}),
         updatedAt: now,
@@ -458,12 +481,13 @@ export function inventoryPayload(policy: Policy, scan: Scan, captures: CaptureRe
     const replacedBy = !found && entry.kind === "docker" && scan.docker.status === "ok"
       ? scan.sources.find((s) => s.kind === "docker" && s.name === entry.name)?.id
       : undefined;
-    const approval = entry.exposure === "list" ? approvalInScope(entry.approval, scope) : undefined;
+    const grant = entry.protected ? activeProtectedGrant(id, entry) : undefined;
+    const approval = entry.exposure === "list" && (!entry.protected || grant) ? approvalInScope(entry.approval, scope) : undefined;
     sources.push({
       id,
       kind: entry.kind,
-      name: found?.name ?? entry.name,
-      state: found?.state ?? (kindCoverage.status === "ok" ? "missing" : "unknown"),
+      name: grant?.source.name ?? found?.name ?? entry.name,
+      state: grant?.source.state ?? found?.state ?? (kindCoverage.status === "ok" ? "missing" : "unknown"),
       access: entry.exposure,
       ...(entry.grant ? { grant: entry.grant } : {}),
       ...(approval ? { approval: approval.request } : {}),

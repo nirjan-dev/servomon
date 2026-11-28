@@ -2,7 +2,7 @@
 
 The host decides which log sources Servomon may know about and whether their output may be captured. The dashboard decides when to capture, within that permission. Nothing is shared by default.
 
-Run these commands on the monitored machine as the agent's service user, the account that owns `/opt/servomon-agent` (by default, the account that ran the installer). They do not need `sudo`. Only `logs review` requires enrollment and contacts the server.
+Run ordinary log commands on the monitored machine as the agent's service user. Standard installs normally use the account that ran the installer; restricted installs use the dedicated `servomon-agent` account. Only `logs review` requires enrollment and contacts the server.
 
 ```sh
 servomon-agent logs scan                               # list local candidates; shares nothing
@@ -21,7 +21,7 @@ servomon-agent logs status                             # what this host shares, 
 
 On systemd hosts, the scan also lists concrete service units and, when readable, the kernel journal. Journal IDs are `journal:<machine-id>/<unit.service>` and `journal:<machine-id>/kernel`; service names alone never identify a source. Unit templates are not selectable, but concrete instances are. Docker and journal availability are reported separately; Docker is not required to share journal sources.
 
-If the user can't read the Docker socket, the scan reports **Docker inventory unavailable** instead of showing an empty list. System journal capture requires the agent service user to have read access to that journal. Neither the scan nor capture asks for elevated access.
+If the user can't read Docker or the journal, `logs scan` reports unavailable coverage rather than assuming sources don't exist. Ordinary scans and capture never request elevation.
 
 ## Exposure levels
 
@@ -51,6 +51,24 @@ For a **List only** source, select **Request access** in Sources or Browse. Revi
 On the host, review the local source and deadline in a terminal. **Allow this session** permits one Debug capture at the next check-in, ending within 15 minutes of approval. A stopped or expired session cannot restart. **Allow future captures** permits Debug (up to 4 hours) or Always and starts Off. **Deny** does not change local sharing. Requests and approvals belong only to the exact source, enrollment, and Servomon destination. They do not install anything or broaden the service user's access to Docker or the journal.
 
 To withdraw either reviewed permission while keeping the source listed, run `servomon-agent logs share <source-id> --list-only`; `logs remove <source-id>` also hides it. Both stop local collection without contacting the server. The dashboard records the withdrawal on the next successful sync; any logs already copied remain until retention or explicit purge.
+
+## Protected Docker and journal sources
+
+Use the [restricted install](/agent-install#restricted-install-for-protected-logs) so the collector cannot open the raw Docker socket or read the system journal. The privileged host helper is separate from the agent and never receives enrollment tokens, dashboard access codes, passwords, or log requests from the network.
+
+1. In a local terminal **as the host administrator**, run one of:
+
+   ```sh
+   servomon-agent logs scan --protected docker
+   servomon-agent logs scan --protected journal
+   ```
+
+   Confirm the one-time scan when prompted. It writes a local metadata snapshot for the picker and named `share`, but does not publish it, read messages, start a reader or grant future scans. It covers rootful Docker at `/run/docker.sock` or canonical system service units; protected kernel and other journal namespaces are not supported. Re-scan if Docker replaced a container or to refresh the snapshot.
+2. Pick an exact ID to list. Run `sudo -u servomon-agent -- servomon-agent logs share SOURCE --list-only` as an administrator, or use `logs manage` as the dedicated account. `refresh` reloads new snapshot rows into an open picker. Protected contents cannot be enabled with `--timed-only` or `--allow-capture`; those still work for sources accessible on standard installs.
+3. On **Logs › Sources**, use **Request access** as usual. Back on this host, run `sudo -u servomon-agent -- servomon-agent logs review CODE` in one terminal. Review the destination and choose one session, future captures or deny. Allowing either option displays a fixed helper command for the **host administrator** to run in a second local terminal. The helper independently checks the native source and shows its name, exact ID, pinned destination, enrollment fingerprint, audience and duration. Enter `yes` there only if that is the intended share. Then enter `yes` in the waiting review before the request expires. A one-session grant ends within 15 minutes of the host approval; reusable access starts Off. A cancelled or denied review grants no content permission. If a review terminal is interrupted after the administrator approved, use the host-admin revoke command below before leaving the host.
+4. To stop and withdraw access while keeping the name listed, use `logs share SOURCE --list-only` as the collector; use `logs remove SOURCE` to also hide it. The local exporter closes open streams without asking Docker, the journal or the dashboard. If the exporter is unavailable, or only administrator access is available, run `sudo /usr/local/libexec/servomon-log-host revoke SOURCE` on the host and confirm. No backend needs to be online. Revocation does not recall delivered records.
+
+Docker authorization follows the full container ID on the scanned engine, never a name or replacement. Journal authorization matches only the exact trusted `_SYSTEMD_UNIT`; manager messages about the service, kernel records, adjacent units, and Docker journald copies are excluded. The exporter sends bounded records on a Unix socket authenticated by the collector UID, not access to the upstream socket, raw journal files, or commands. The dashboard may show the last state observed at approval; the applied capture status reports native reader failures.
 
 ## Debug and Always capture
 

@@ -29,6 +29,26 @@ Keep the terminal open until approval and installation finish. Pairing requests 
 
 **Docker access:** if `/var/run/docker.sock` exists and the service user is not in its group, the installer adds `SupplementaryGroups=<socket group>` (usually `docker`) to the unit so the agent can report containers, and prints a notice. Docker socket access is root-equivalent on the host. Pass **`--no-docker-access`** to skip it; host metrics still work. Hosts without Docker are unaffected. Agent logs are JSON lines; set `LOG_LEVEL=debug` in `.env` for debug mode (see [troubleshooting](/troubleshooting)).
 
+## Restricted install for protected logs
+
+Use this profile when the collector must not have Docker control or system-journal access. It requires Linux with systemd and a clean Servomon install. It creates the dedicated non-login `servomon-agent` account and does not add it to any supplementary groups. Host metrics still work. Container metrics and remote actions are unavailable; approving protected logs does not restore them.
+
+As the host administrator, download and verify the installer before running it:
+
+```sh
+release=https://github.com/nirjan-dev/servomon/releases/latest/download
+curl -fLO "$release/install.sh"
+curl -fLO "$release/SHA256SUMS"
+grep '  install.sh$' SHA256SUMS | sha256sum --check
+sudo sh ./install.sh --restricted --server https://monitor.example.com --name mini-pc
+```
+
+The installer verifies both release binaries. Enrollment still runs as the collector; compare its pairing code and fingerprint in the dashboard. The collector's credentials and local state live in `/var/lib/servomon-agent`; its executable, host helper, source grants and service definitions are root-owned. Do not add sudo rules, Docker ACLs or journal groups for this account, or run the collector executable as root. The installer refuses broad access or existing systemd unit overrides rather than assuming the account is restricted.
+
+To upgrade, verify the newer release installer the same way and run `sudo sh ./install.sh` without `--server`. The root-owned profile retains the account, destination, existing source grants and isolation settings. Do not run pre-restricted-profile installers as downgrades. Use the same verified installer with `--uninstall` to remove both exporters, grants and credentials; revoke the enrollment on the dashboard too. The reserved system account remains locked on uninstall. An administrator can remove it explicitly after checking that no remaining files or processes use its UID.
+
+See [Protected Docker and journal sources](/log-sources#protected-docker-and-journal-sources) for discovery, approval and emergency local revocation.
+
 ## Docker Desktop for Linux
 
 Run the installer as your normal desktop user so the service can access your own Desktop socket. Engine discovery uses this order:
@@ -83,7 +103,7 @@ journalctl -u servomon-agent -f
 
 ## Upgrade
 
-Run this on the agent machine:
+For standard installs, run this on the agent machine. Restricted installs use the verified installer as described above.
 
 ```sh
 servomon-agent upgrade --check             # only report whether a newer release exists
@@ -96,6 +116,8 @@ The installer links `/usr/local/bin/servomon-agent` to the installed executable,
 Agents installed before v0.2.2 have no `upgrade` command or PATH link yet: re-run the installer command once (`--server` can be omitted when `/opt/servomon-agent/.env` exists). Version-pinned manual downloads use `/releases/download/vX.Y.Z/` in place of `/releases/latest/download/`.
 
 ## Remove
+
+For standard installs:
 
 ```sh
 servomon-agent uninstall

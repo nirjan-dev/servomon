@@ -1,11 +1,11 @@
 #!/bin/sh
 # Install or upgrade the Linux agent; --ca-cert FILE trusts a private server CA;
-# --no-docker-access skips granting the service the Docker socket's group.
+# --no-docker-access skips a group grant; --restricted installs a dedicated collector.
 set -eu
 
 fail() { printf 'servomon: %s\n' "$*" >&2; exit 1; }
-usage() { printf '%s\n' 'Usage: install.sh [--server URL] [--name NAME] [--version vX.Y.Z] [--ca-cert FILE] [--no-docker-access] | --uninstall' '--server is required for a new install; upgrades keep the existing configuration.'; }
-server='' name='' version=latest uninstall=false ca_cert='' docker_access=true
+usage() { printf '%s\n' 'Usage: install.sh [--server URL] [--name NAME] [--version vX.Y.Z] [--ca-cert FILE] [--no-docker-access | --restricted] | --uninstall' '--server is required for a new install; upgrades keep the existing configuration.'; }
+server='' name='' version=latest uninstall=false ca_cert='' docker_access=true restricted=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --server|--name|--version|--ca-cert)
@@ -15,6 +15,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --uninstall) uninstall=true;;
     --no-docker-access) docker_access=false;;
+    --restricted) restricted=true;;
     --help|-h) usage; exit 0;;
     *) usage >&2; fail "Unknown option: $1";;
   esac
@@ -27,11 +28,42 @@ privileged() {
 install_dir=/opt/servomon-agent
 unit=/etc/systemd/system/servomon-agent.service
 command_link=/usr/local/bin/servomon-agent
+protected_dir=/etc/servomon-logs
+protected_helper=/usr/local/libexec/servomon-log-host
+exporter_prefix=/etc/systemd/system/servomon-log-exporter@
+state_dir=/var/lib/servomon-agent
+restricted_user=servomon-agent
+if [ -e "$protected_dir/install.json" ] || [ -L "$protected_dir/install.json" ]; then
+  restricted=true
+fi
+if [ "$restricted" = true ]; then
+  [ "$(id -u)" -eq 0 ] || fail 'Restricted install/upgrade needs a host administrator running the verified installer as root'
+  if [ ! -f "$protected_dir/install.json" ]; then
+    [ "$uninstall" = false ] || fail 'No restricted installation exists'
+    [ ! -e "$unit" ] && [ ! -e "$install_dir" ] && [ ! -e "$state_dir" ] && [ ! -e "$protected_dir" ] ||
+      fail 'Restricted profile needs a clean install; do not reuse old identities. Uninstall and re-enroll explicitly.'
+    [ -n "$server" ] || fail '--server is required for a restricted install'
+    ! getent passwd "$restricted_user" >/dev/null && ! getent group "$restricted_user" >/dev/null ||
+      fail "Dedicated name $restricted_user already exists; refusing to reuse it"
+  fi
+  for dir in "$install_dir" "$protected_dir" "$state_dir" /usr/local/libexec; do
+    [ ! -L "$dir" ] || fail "Refusing linked restricted install directory: $dir"
+  done
+  if [ -e "$command_link" ] && [ "$(readlink "$command_link" 2>/dev/null)" != "$protected_helper" ]; then
+    fail "Refusing to replace existing $command_link"
+  fi
+fi
 # Upgrades keep the existing service user, whoever runs the upgrade.
 existing_user=$(sed -n 's/^User=//p' "$unit" 2>/dev/null | head -n 1)
-service_user=${existing_user:-${SUDO_USER:-$(id -un)}}
-service_home=$(getent passwd "$service_user" | cut -d: -f6)
-[ -n "$service_home" ] || fail "Cannot determine home for $service_user"
+if [ "$restricted" = true ]; then
+  service_user=$restricted_user
+  service_home=$state_dir
+else
+  service_user=${existing_user:-${SUDO_USER:-$(id -un)}}
+  service_home=$(getent passwd "$service_user" | cut -d: -f6)
+  [ -n "$service_home" ] || fail "Cannot determine home for $service_user"
+  if grep -qx '# Servomon: do not grant Docker access' "$unit" 2>/dev/null; then docker_access=false; fi
+fi
 as_service_user() {
   if [ "$(id -un)" = "$service_user" ]; then
     env HOME="$service_home" "$@"
@@ -45,9 +77,18 @@ if [ "$uninstall" = true ]; then
   case "$answer" in y|Y|yes|YES) ;; *) fail 'Uninstall cancelled';; esac
   privileged systemctl disable --now servomon-agent.service || true
   privileged rm -f "$unit"
+  if [ "$restricted" = true ]; then
+    systemctl disable --now servomon-log-exporter@docker.service servomon-log-exporter@journal.service || true
+    rm -f "${exporter_prefix}docker.service" "${exporter_prefix}journal.service"
+  fi
   privileged systemctl daemon-reload
   privileged rm -rf "$install_dir"
-  if [ "$(readlink "$command_link" 2>/dev/null)" = "$install_dir/servomon-agent" ]; then
+  if [ "$restricted" = true ]; then
+    rm -rf "$state_dir" "$protected_dir"
+    rm -f "$protected_helper"
+    if [ "$(readlink "$command_link" 2>/dev/null)" = "$protected_helper" ]; then rm -f "$command_link"; fi
+    # Account removal is explicit; a stale numeric UID must never be reassigned by install.
+  elif [ "$(readlink "$command_link" 2>/dev/null)" = "$install_dir/servomon-agent" ]; then
     privileged rm -f "$command_link"
   fi
   printf '%s\n' 'Servomon agent uninstalled. Revoke its credentials in the dashboard as well.'
@@ -55,7 +96,9 @@ if [ "$uninstall" = true ]; then
 fi
 
 if [ -z "$server" ]; then
-  privileged test -f "$install_dir/.env" || fail '--server URL is required for a new install'
+  env_dir=$install_dir
+  if [ "$restricted" = true ]; then env_dir=$state_dir; fi
+  privileged test -f "$env_dir/.env" || fail '--server URL is required for a new install'
 else
   case "$server" in http://*|https://*) ;; *) fail '--server must be an HTTP(S) URL';; esac
   # These values go into a dotenv file, not a shell script.
@@ -94,13 +137,143 @@ fetch() {
 fetch "$asset"
 fetch SHA256SUMS
 # Select exactly this asset; never trust paths supplied by the manifest.
-checksum=$(while read -r hash filename rest; do
-  if [ "$filename" = "$asset" ] && [ -z "$rest" ]; then printf '%s' "$hash"; fi
-done <"$tmp/SHA256SUMS")
-[ "${#checksum}" -eq 64 ] || fail "Missing or invalid checksum for $asset"
-case "$checksum" in *[!0-9a-fA-F]*) fail 'Invalid SHA256 checksum';; esac
-printf '%s  %s\n' "$checksum" "$asset" >"$tmp/checksum"
-(cd "$tmp" && sha256sum -c checksum) || fail 'Checksum verification failed; nothing installed'
+verify() {
+  checksum=$(while read -r hash filename rest; do
+    if [ "$filename" = "$1" ] && [ -z "$rest" ]; then printf '%s' "$hash"; fi
+  done <"$tmp/SHA256SUMS")
+  [ "${#checksum}" -eq 64 ] || fail "Missing or invalid checksum for $1"
+  case "$checksum" in *[!0-9a-fA-F]*) fail 'Invalid SHA256 checksum';; esac
+  printf '%s  %s\n' "$checksum" "$1" >"$tmp/checksum"
+  (cd "$tmp" && sha256sum -c checksum) || fail 'Checksum verification failed; nothing installed'
+}
+verify "$asset"
+
+if [ "$restricted" = true ]; then
+  helper_asset=servomon-log-host-linux-$arch
+  fetch "$helper_asset"
+  verify "$helper_asset"
+  chmod 755 "$tmp/$helper_asset"
+  if [ ! -f "$protected_dir/install.json" ]; then
+    useradd --system --user-group --home-dir "$state_dir" --no-create-home --shell /usr/sbin/nologin "$service_user"
+    install -d -m 755 -o root -g root "$protected_dir"
+    "$tmp/$helper_asset" configure "$(id -u "$service_user")" "$(id -g "$service_user")" "${server%/}"
+  fi
+  "$tmp/$helper_asset" check-install "$(id -u "$service_user")" "$(id -g "$service_user")" "$server"
+  [ "$(id -u "$service_user")" -ne 0 ] &&
+    [ "$(id -G "$service_user")" = "$(id -g "$service_user")" ] &&
+    [ "$(id -gn "$service_user")" = "$restricted_user" ] ||
+    fail 'Restricted account has unexpected identity or supplementary groups'
+  if [ -S /run/docker.sock ] && as_service_user test -w /run/docker.sock; then
+    fail 'Restricted account already has Docker socket access; remove that host permission before continuing'
+  fi
+  if as_service_user /usr/bin/journalctl --system --quiet -n 1 -o json --no-pager 2>/dev/null | grep -q .; then
+    fail 'Restricted account already has system journal access; remove that host permission before continuing'
+  fi
+  install -d -m 755 -o root -g root "$install_dir" /usr/local/libexec
+  install -d -m 700 -o "$service_user" -g "$restricted_user" "$state_dir"
+  install -d -m 750 -o root -g "$restricted_user" "$protected_dir/docker" "$protected_dir/journal"
+  install -m 755 -o root -g root "$tmp/$helper_asset" "$protected_helper.new"
+  mv -T "$protected_helper.new" "$protected_helper"
+  systemctl stop servomon-agent.service 2>/dev/null || :
+  install -m 755 -o root -g root "$tmp/$asset" "$install_dir/servomon-agent.new"
+  mv -T "$install_dir/servomon-agent.new" "$install_dir/servomon-agent"
+  cert_line=''
+  if [ -n "$ca_cert" ]; then install -m 644 -o root -g root "$ca_cert" "$install_dir/ca.crt"; fi
+  if [ -f "$install_dir/ca.crt" ]; then cert_line="Environment=DENO_CERT=$install_dir/ca.crt"; fi
+  if ! as_service_user test -f "$state_dir/.env"; then
+    [ -n "$server" ] || fail 'Agent state has no enrollment configuration'
+    (umask 077; printf 'SERVER_URL=%s\nNAME=%s\n' "${server%/}" "$name" >"$tmp/env")
+    # The destination directory is collector-writable. Never copy there as root.
+    as_service_user sh -c 'umask 077; cat > "$1"' sh "$state_dir/.env" <"$tmp/env"
+  fi
+  cat >"$tmp/restricted.service" <<EOF
+[Unit]
+Description=Servomon restricted monitoring agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$service_user
+Group=$restricted_user
+Environment=HOME=$state_dir
+$cert_line
+WorkingDirectory=$state_dir
+ExecStart=$install_dir/servomon-agent
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+ProtectSystem=strict
+ReadWritePaths=$state_dir
+InaccessiblePaths=-/run/docker.sock -/var/log/journal -/run/log/journal
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  for kind in docker journal; do
+    case "$kind" in
+      docker) blocked='-/var/log/journal -/run/log/journal';;
+      journal) blocked='-/run/docker.sock';;
+    esac
+    cat >"$tmp/exporter.service" <<EOF
+[Unit]
+Description=Servomon protected $kind log exporter
+
+[Service]
+Type=simple
+ExecStart=$protected_helper serve $kind
+RuntimeDirectory=servomon-logs-$kind
+RuntimeDirectoryMode=0755
+ProtectSystem=strict
+ReadWritePaths=$protected_dir/$kind
+InaccessiblePaths=$blocked
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_CHOWN
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    install -m 644 -o root -g root "$tmp/exporter.service" "$exporter_prefix$kind.service"
+  done
+  install -m 644 -o root -g root "$tmp/restricted.service" "$unit"
+  systemctl daemon-reload
+  for service in servomon-agent.service servomon-log-exporter@docker.service servomon-log-exporter@journal.service; do
+    overrides=$(systemctl show --property=DropInPaths --value "$service") ||
+      fail "Cannot inspect systemd unit $service"
+    [ -z "$overrides" ] ||
+      fail "Restricted install cannot verify local unit overrides for $service; remove the overrides and rerun"
+  done
+  for kind in docker journal; do
+    if systemctl is-active --quiet "servomon-log-exporter@$kind.service"; then systemctl restart "servomon-log-exporter@$kind.service"; fi
+  done
+  (cd "$state_dir" && if [ -n "$cert_line" ]; then
+    as_service_user env "DENO_CERT=$install_dir/ca.crt" "$install_dir/servomon-agent" enroll
+  else
+    as_service_user "$install_dir/servomon-agent" enroll
+  fi)
+  if [ ! -e "$command_link" ] || [ "$(readlink "$command_link" 2>/dev/null)" = "$protected_helper" ]; then
+    ln -sfn "$protected_helper" "$command_link"
+  else
+    fail "Refusing to replace existing $command_link"
+  fi
+  systemctl enable --now servomon-agent.service
+  printf '%s\n' 'Restricted Servomon agent installed. Direct Docker metrics and actions are unavailable.' \
+    'No broad system journal or Docker access was granted.' \
+    'Use the verified release installer as host administrator to upgrade; restricted mode is preserved.'
+  exit 0
+fi
 privileged install -d -m 700 -o "$service_user" "$install_dir"
 if [ -n "$ca_cert" ]; then
   privileged install -m 644 "$ca_cert" "$install_dir/ca.crt"
@@ -123,6 +296,8 @@ fi
 # refuses to start a unit naming an unknown group).
 docker_socket=/var/run/docker.sock
 docker_groups=''
+docker_opt_out=''
+if [ "$docker_access" = false ]; then docker_opt_out='# Servomon: do not grant Docker access'; fi
 if [ -S "$docker_socket" ]; then
   socket_owner=$(stat -c %U "$docker_socket")
   socket_gid=$(stat -c %g "$docker_socket")
@@ -162,6 +337,7 @@ User=$service_user
 Environment=HOME=$service_home
 $ca_environment
 $docker_groups
+$docker_opt_out
 WorkingDirectory=/opt/servomon-agent
 ExecStart=/opt/servomon-agent/servomon-agent
 Restart=always

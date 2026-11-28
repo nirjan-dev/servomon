@@ -1,10 +1,11 @@
 // `servomon-agent logs …`: the host owner's local control over which log
 // sources Servomon may list or capture. Only `review` needs enrollment and
-// contacts the server. No command prompts for sudo.
+// contacts the server. Protected host-admin operations use a separate executable.
 
 import { REVIEW_CODE } from "../../shared/lib/logAccess.ts";
 import { resolveDockerSocket } from "./dockerSocket.ts";
 import { reviewLogAccess } from "./logReview.ts";
+import { activeProtectedGrant, protectedSnapshots, RESTRICTED_STATE, restrictedProfile } from "./protectedLogs.ts";
 import {
   applyChanges,
   type Candidate,
@@ -39,6 +40,7 @@ const SHARE_FLAGS: Record<string, Exclude<Exposure, "hidden">> = {
 const USAGE = [
   "Usage: servomon-agent logs <command>",
   "  scan                                  list local log sources (nothing is shared)",
+  "  scan --protected docker|journal       host-admin launcher: one-time local metadata scan",
   "  manage                                pick sources to list, permit capture or hide, review, then apply",
   "  share <source-id>... --list-only      let Servomon list these sources (names only, no log contents)",
   "  share <source-id>... --timed-only     also let operators capture output in Debug sessions of up to 1 hour",
@@ -73,6 +75,7 @@ export function parseLogsCommand(args: string[]): LogsCommand | Error | null {
 /** The agent's install directory: next to the compiled binary, or the working directory under `deno run`. */
 export function agentDir(): string {
   if (!Deno.build.standalone) return Deno.cwd();
+  if (restrictedProfile()) return RESTRICTED_STATE;
   const exec = Deno.execPath();
   return exec.slice(0, exec.lastIndexOf("/")) || "/";
 }
@@ -110,7 +113,7 @@ function coverageLine(coverage: KindCoverage, count: number): string {
     return `Docker: ${count} container${count === 1 ? "" : "s"} visible to ${Deno.env.get("USER") ?? `uid ${Deno.uid()}`}.`;
   }
   const hint = coverage.reason === "denied"
-    ? " This user cannot read the Docker socket; scan as a user who can, or skip Docker."
+    ? " This user cannot read the Docker socket. On restricted installs the host administrator can run: servomon-agent logs scan --protected docker."
     : "";
   return `Docker inventory unavailable: ${coverage.detail}.${hint}`;
 }
@@ -133,10 +136,19 @@ async function context(): Promise<Context> {
   }
   return {
     dir,
-    socket: await resolveDockerSocket(),
+    socket: restrictedProfile() ? "/run/servomon-logs-no-direct-docker.sock" : await resolveDockerSocket(),
     serverUrl: Deno.env.get("SERVER_URL") || env.SERVER_URL || null,
     token: Deno.env.get("AGENT_TOKEN") || env.AGENT_TOKEN || null,
   };
+}
+
+async function scanForEdits(socket: string): Promise<Scan> {
+  const found = await scanAll(socket);
+  const live = new Set(found.sources.map((source) => source.id));
+  for (const source of protectedSnapshots()) {
+    if (!live.has(source.id)) found.sources.push(source);
+  }
+  return found;
 }
 
 async function scan(ctx: Context): Promise<number> {
@@ -193,7 +205,7 @@ function printPreview(ctx: Context, policy: Policy, changes: ExposureChange[]): 
 
 async function apply(ctx: Context, policy: Policy, changes: ExposureChange[]): Promise<number> {
   try {
-    const applied = await applyChanges(ctx.dir, policy.revision, changes, () => scanAll(ctx.socket));
+    const applied = await applyChanges(ctx.dir, policy.revision, changes, () => scanForEdits(ctx.socket));
     console.log(`Applied locally (revision ${applied.revision}). The running agent syncs it to the dashboard.`);
     return 0;
   } catch (error) {
@@ -223,7 +235,7 @@ async function foreignUser(ctx: Context): Promise<string | null> {
 async function share(ctx: Context, ids: string[], to: Exposure): Promise<number> {
   const denied = await foreignUser(ctx);
   if (denied) return reject(denied);
-  const [found, policy] = await Promise.all([scanAll(ctx.socket), readPolicy(ctx.dir)]);
+  const [found, policy] = await Promise.all([scanForEdits(ctx.socket), readPolicy(ctx.dir)]);
   const candidates = new Map(found.sources.map((source) => [source.id, source as Candidate | (PolicyEntry & { id: string })]));
   if (to === "list") {
     // Downgrades and clearing reviewed grants must also work offline.
@@ -292,7 +304,7 @@ async function ask(read: () => Promise<string | null>, prompt: string): Promise<
   return await read();
 }
 
-const PICKER_HELP = "Commands: list|timed|capture|hide <#...> | find <text> | find (clear) | apply | quit";
+const PICKER_HELP = "Commands: list|timed|capture|hide <#...> | find <text> | find (clear) | refresh | apply | quit";
 const PICKER_VERBS: Record<string, Exposure> = { list: "list", timed: "timed", capture: "capture", hide: "hidden" };
 
 /**
@@ -305,7 +317,7 @@ async function manage(ctx: Context): Promise<number> {
   }
   const denied = await foreignUser(ctx);
   if (denied) return reject(denied);
-  const [found, policy] = await Promise.all([scanAll(ctx.socket), readPolicy(ctx.dir)]);
+  const [found, policy] = await Promise.all([scanForEdits(ctx.socket), readPolicy(ctx.dir)]);
   console.log(coverageLine(found.docker, found.sources.filter((s) => s.kind === "docker").length));
   console.log(journalCoverageLine(found.journal, found.sources.filter((s) => s.kind === "journal").length));
   // Sources this host already exposes stay manageable when the engine no longer reports them.
@@ -316,9 +328,12 @@ async function manage(ctx: Context): Promise<number> {
       rows.push({ id, ...entry, state: kindCov.status === "ok" ? "missing" : "unknown" });
     }
   }
+  if (restrictedProfile()) {
+    console.log("For protected metadata, run servomon-agent logs scan --protected docker|journal as host administrator in another terminal, then refresh here. Protected output requires review.");
+  }
   if (!rows.length) {
     console.log("No log sources to manage.");
-    return 0;
+    if (!restrictedProfile()) return 0;
   }
   const edits = new Map<string, Exposure>();
   const read = lineReader();
@@ -334,7 +349,7 @@ async function manage(ctx: Context): Promise<number> {
         ["#", "Exposure", "Name", "Kind", "State", "Source ID"],
         ...shown.map(({ source, number }) => [
           String(number),
-          (edits.has(source.id) ? EXPOSURE_LABEL[edits.get(source.id)!] + " *" : exposureLabel(policy.sources[source.id])),
+          (edits.has(source.id) ? EXPOSURE_LABEL[edits.get(source.id)!] + " *" : exposureLabel(source.id, policy.sources[source.id])),
           source.name,
           source.kind,
           source.state,
@@ -359,6 +374,14 @@ async function manage(ctx: Context): Promise<number> {
     }
     if (verb === "find") {
       filter = args.join(" ").toLowerCase();
+      render();
+      continue;
+    }
+    if (verb === "refresh") {
+      const known = new Set(rows.map((source) => source.id));
+      for (const source of (await scanForEdits(ctx.socket)).sources) {
+        if (!known.has(source.id)) rows.push(source);
+      }
       render();
       continue;
     }
@@ -397,8 +420,8 @@ async function manage(ctx: Context): Promise<number> {
   }
 }
 
-function exposureLabel(entry?: PolicyEntry): string {
-  const approval = entry?.approval;
+function exposureLabel(id: string, entry?: PolicyEntry): string {
+  const approval = entry?.protected && !activeProtectedGrant(id, entry) ? undefined : entry?.approval;
   if (approval?.decision === "reusable") return "Approved: future captures";
   if (approval?.decision === "session") {
     return approval.deadline > Date.now() ? `Approved: single session until ${new Date(approval.deadline).toISOString()}` : "List only (approval expired)";
@@ -411,7 +434,7 @@ async function status(ctx: Context): Promise<number> {
   console.log(ctx.serverUrl ? `Server: ${ctx.serverUrl} (${ctx.token ? "enrolled" : "not enrolled"})` : "Server: not configured");
   const entries = Object.entries(policy.sources);
   if (entries.length) {
-    console.log(`\n${table([["Name", "Kind", "Exposure", "Source ID"], ...entries.map(([id, e]) => [e.name, e.kind, exposureLabel(e), id])])}\n`);
+    console.log(`\n${table([["Name", "Kind", "Exposure", "Source ID"], ...entries.map(([id, e]) => [e.name, e.kind, exposureLabel(id, e), id])])}\n`);
   } else {
     console.log("No log sources are shared from this host. Find them with: servomon-agent logs scan");
   }
