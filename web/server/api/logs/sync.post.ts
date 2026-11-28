@@ -42,6 +42,7 @@ export default defineEventHandler(async (event) => {
   return {
     syncedAt,
     revision: parsed.data.revision,
+    attentionPositions: true,
     sessions: sessions.map((s) => ({
       source: s.source,
       session: s.session,

@@ -1,0 +1,32 @@
+import { z } from "zod";
+import { findAgentBySystem } from "../../../utils/agentStore";
+import { authenticate } from "../../../utils/auth";
+import { currentSource, DOCKER_SOURCE_ID } from "../../../utils/logSources";
+import { logStore } from "../../../utils/logStore";
+
+const system = z.string().max(64).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
+const schema = z.union([
+  z.object({ system, notifications: z.boolean() }).strict(),
+  z.object({ system, source: z.string().regex(DOCKER_SOURCE_ID), format: z.enum(["off", "json", "logfmt"]) }).strict(),
+]);
+
+export default defineEventHandler(async (event) => {
+  const parsed = schema.safeParse(await readBody(event).catch(() => null));
+  if (!parsed.success) throw createError({ statusCode: 400, statusMessage: "Invalid attention settings" });
+  const settings = parsed.data;
+  if ("source" in settings) {
+    const source = await currentSource(settings.system, settings.source);
+    if (!source) throw createError({ statusCode: 404, statusMessage: "Source not listed by this system" });
+    if (!source.grant) throw createError({ statusCode: 403, statusMessage: "Host does not allow capture for this source" });
+    await logStore.setAttentionFormat({ ...settings, agentId: source.agentId, grant: source.grant });
+  } else {
+    if (!(await findAgentBySystem(settings.system))) throw createError({ statusCode: 404, statusMessage: "System not enrolled" });
+    await logStore.setAttentionNotifications(settings.system, settings.notifications);
+  }
+  const timestamp = Date.now();
+  await useStorage("audit").setItem(`${timestamp}-${Math.random().toString(36).slice(2, 10)}`, {
+    event: "log-attention-settings", actor: authenticate(event)?.username, timestamp, ...settings,
+  }).catch(() => console.error("failed to append attention settings audit"));
+  setHeader(event, "Cache-Control", "no-store");
+  return { saved: true };
+});

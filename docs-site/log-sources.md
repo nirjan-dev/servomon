@@ -76,4 +76,12 @@ Docker severity comes only from a structured level in the line (JSON `level`/`se
 
 The **Logs** button on a system page opens Browse for that system; the **Logs** link on a container row opens it for that exact container, if the host lists it.
 
-Deleting a system from the dashboard also deletes its log source list and its captured logs.
+## Needs attention
+
+**Logs › Needs attention** groups emergencies, alerts and criticals (journal priorities 0–2) from captured journal sources. Captured Docker sources participate only if you select **JSON level** or **logfmt level** for that exact source under **Attention settings**. Only the structured `level` field with a value of `fatal` or `critical` qualifies. A new host grant starts Docker grouping Off. Ordinary errors, plain text and stderr alone never create groups.
+
+A group counts matching events from one source. A new event after 15 quiet minutes starts a new group. **View context** opens nearby retained logs; evidence can expire before the group. **Acknowledge** marks the group reviewed for all operators without deleting evidence or suggesting recovery. Overview shows only the count of groups awaiting review, not log text.
+
+External notifications are **Off** by default. Enable **Send critical log notifications** separately for each system in **Attention settings**. They require that system's **Alerts** toggle and an existing push or Discord configuration. Each new episode can trigger at most one attempt, subject to a 15-minute limit per system. Catch-up, events without a verifiable position or fresh source timestamp, and retries do not notify. Notices contain only a fixed reason, the system name and an occurrence count. The queue remains useful even if delivery is disabled or unsuccessful.
+
+Deleting a system also deletes its log source list, captured logs and attention settings and groups. Stopping capture or removing host permission does not erase history.

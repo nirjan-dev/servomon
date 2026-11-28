@@ -49,6 +49,7 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
   let sessions: CaptureSession[] = [];
   let appliedRevision: number | null = null;
   let reportPending = false;
+  let attentionPositions = false;
   const capture = startLogCapture({
     url: options.batchUrl,
     token: options.token,
@@ -56,6 +57,7 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
     dockerSocket: options.dockerSocket,
     timeoutMs: options.timeoutMs,
     reviewScope: scope,
+    attentionPositions: () => attentionPositions,
     onChange: () => {
       reportPending = true;
     },
@@ -117,7 +119,8 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
       recordFailure("http", { status: response.status });
       return;
     }
-    const ack = await response.json() as { syncedAt?: unknown; revision?: unknown; sessions?: unknown };
+    const ack = await response.json() as { syncedAt?: unknown; revision?: unknown; sessions?: unknown; attentionPositions?: unknown };
+    attentionPositions = ack.attentionPositions === true;
     if (typeof ack.syncedAt === "number" && ack.revision === payload.revision) {
       syncedRevision = payload.revision;
       await writeSyncState(options.dir, { syncedAt: ack.syncedAt, revision: payload.revision });

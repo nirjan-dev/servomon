@@ -7,6 +7,7 @@
 // and short, and the reply is { id, result } or { id, error }. The caller
 // passes `now` with every request: the server has one clock.
 "use strict";
+const { createHash } = require("node:crypto");
 const { mkdirSync } = require("node:fs");
 const { dirname } = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
@@ -81,6 +82,50 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS records_system ON records (system, seq);
   CREATE INDEX IF NOT EXISTS records_source ON records (system, source, seq);
   CREATE INDEX IF NOT EXISTS records_received ON records (received_at);
+  CREATE TABLE IF NOT EXISTS attention_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    system TEXT NOT NULL,
+    source TEXT NOT NULL,
+    name TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    code TEXT NOT NULL,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+    occurrences INTEGER NOT NULL DEFAULT 1,
+    first_seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    acknowledged_at INTEGER,
+    notification TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS attention_episode ON attention_groups (agent_id, source, rule, code, id DESC);
+  CREATE INDEX IF NOT EXISTS attention_last_seen ON attention_groups (last_seen);
+  CREATE INDEX IF NOT EXISTS attention_group_scope ON attention_groups (system, source);
+  CREATE TABLE IF NOT EXISTS attention_positions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    system TEXT NOT NULL,
+    source TEXT NOT NULL,
+    position TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    UNIQUE (agent_id, source, position)
+  );
+  CREATE INDEX IF NOT EXISTS attention_position_age ON attention_positions (received_at);
+  CREATE INDEX IF NOT EXISTS attention_position_scope ON attention_positions (system, source);
+  CREATE TABLE IF NOT EXISTS attention_formats (
+    agent_id TEXT NOT NULL,
+    system TEXT NOT NULL,
+    source TEXT NOT NULL,
+    grant_id TEXT NOT NULL,
+    format TEXT NOT NULL,
+    PRIMARY KEY (agent_id, source)
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS attention_format_system ON attention_formats (system);
+  CREATE TABLE IF NOT EXISTS attention_notifications (
+    system TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL,
+    last_sent INTEGER
+  ) WITHOUT ROWID;
 
 `);
 db.exec(`
@@ -104,6 +149,10 @@ db.exec(`
 const ACCESS_REQUEST_MS = 10 * 60_000;
 const ACCESS_RETENTION_MS = 24 * 60 * 60_000;
 const LEASE_MS = 60_000;
+const ATTENTION_QUIET_MS = 15 * 60_000;
+const ATTENTION_FRESH_MS = 60_000;
+const MAX_ATTENTION_GROUPS = 4096;
+const MAX_ATTENTION_POSITIONS = 32768;
 for (const sql of [
   "ALTER TABLE sessions ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE sessions ADD COLUMN stop_confirmed INTEGER NOT NULL DEFAULT 1",
@@ -229,12 +278,12 @@ const statements = {
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ),
   newest: db.prepare("SELECT max(seq) AS seq FROM records WHERE system = ?"),
-  record: db.prepare(`SELECT ${ENTRY_COLUMNS} FROM records WHERE system = ? AND seq = ? AND received_at >= ?`),
+  record: db.prepare(`SELECT ${ENTRY_COLUMNS}, agent_id FROM records WHERE system = ? AND seq = ? AND received_at >= ?`),
   contextOlder: db.prepare(
-    `SELECT ${ENTRY_COLUMNS} FROM records WHERE system = ? AND source = ? AND seq < ? AND received_at >= ? ORDER BY seq DESC LIMIT ?`,
+    `SELECT ${ENTRY_COLUMNS} FROM records WHERE system = ? AND source = ? AND agent_id = ? AND seq < ? AND received_at >= ? ORDER BY seq DESC LIMIT ?`,
   ),
   contextNewer: db.prepare(
-    `SELECT ${ENTRY_COLUMNS} FROM records WHERE system = ? AND source = ? AND seq > ? AND received_at >= ? ORDER BY seq ASC LIMIT ?`,
+    `SELECT ${ENTRY_COLUMNS} FROM records WHERE system = ? AND source = ? AND agent_id = ? AND seq > ? AND received_at >= ? ORDER BY seq ASC LIMIT ?`,
   ),
   retained: db.prepare(
     `SELECT r.source AS source, count(*) AS entries, min(r.received_at) AS oldest, max(r.received_at) AS newest,
@@ -274,6 +323,130 @@ const statements = {
     )`,
   ),
 };
+
+const attention = {
+  position: db.prepare(
+    "INSERT OR IGNORE INTO attention_positions (agent_id, system, source, position, received_at) VALUES (?, ?, ?, ?, ?)",
+  ),
+  episode: db.prepare(
+    "SELECT id, last_seen FROM attention_groups WHERE agent_id = ? AND source = ? AND rule = ? AND code = ? ORDER BY id DESC LIMIT 1",
+  ),
+  repeat: db.prepare("UPDATE attention_groups SET last_seen = ?, occurrences = occurrences + 1, last_seq = ? WHERE id = ?"),
+  open: db.prepare(
+    `INSERT INTO attention_groups (agent_id, system, source, name, rule, code, first_seen, last_seen, first_seq, last_seq, notification)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ),
+  count: db.prepare("SELECT occurrences FROM attention_groups WHERE id = ?"),
+  summary: db.prepare(
+    "SELECT count(*) AS groups, count(DISTINCT system) AS systems FROM attention_groups WHERE acknowledged_at IS NULL AND last_seen >= ?",
+  ),
+  list: db.prepare(
+    `SELECT g.*,
+       (SELECT seq FROM records WHERE seq = g.last_seq AND received_at >= ?) AS newest_evidence,
+       (SELECT seq FROM records WHERE seq = g.first_seq AND received_at >= ?) AS oldest_evidence
+     FROM attention_groups g
+     WHERE (g.acknowledged_at IS NOT NULL) = ? AND g.last_seen >= ? AND g.id < ? ORDER BY g.id DESC LIMIT ?`,
+  ),
+  acknowledge: db.prepare(
+    "UPDATE attention_groups SET acknowledged_at = coalesce(acknowledged_at, ?) WHERE id = ? AND last_seen >= ?",
+  ),
+  formats: db.prepare("SELECT source, grant_id, format FROM attention_formats WHERE agent_id = ?"),
+  format: db.prepare("SELECT format FROM attention_formats WHERE agent_id = ? AND source = ? AND grant_id = ?"),
+  setFormat: db.prepare(
+    `INSERT INTO attention_formats (agent_id, system, source, grant_id, format) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (agent_id, source) DO UPDATE SET grant_id = excluded.grant_id, format = excluded.format`,
+  ),
+  removeFormat: db.prepare("DELETE FROM attention_formats WHERE agent_id = ? AND source = ?"),
+  notifications: db.prepare("SELECT enabled, last_sent FROM attention_notifications WHERE system = ?"),
+  setNotifications: db.prepare(
+    `INSERT INTO attention_notifications (system, enabled) VALUES (?, ?)
+     ON CONFLICT (system) DO UPDATE SET enabled = excluded.enabled`,
+  ),
+  reserve: db.prepare("UPDATE attention_notifications SET last_sent = ? WHERE system = ?"),
+  capGroups: db.prepare("DELETE FROM attention_groups WHERE id <= (SELECT id FROM attention_groups ORDER BY id DESC LIMIT 1 OFFSET ?)"),
+  capPositions: db.prepare("DELETE FROM attention_positions WHERE id <= (SELECT id FROM attention_positions ORDER BY id DESC LIMIT 1 OFFSET ?)"),
+  expireGroups: db.prepare("DELETE FROM attention_groups WHERE id IN (SELECT id FROM attention_groups WHERE last_seen < ? LIMIT ?)"),
+  expirePositions: db.prepare("DELETE FROM attention_positions WHERE id IN (SELECT id FROM attention_positions WHERE received_at < ? LIMIT ?)"),
+  deleteSystem: ["attention_groups", "attention_positions", "attention_formats", "attention_notifications"].map(
+    (table) => db.prepare(`DELETE FROM ${table} WHERE system = ?`),
+  ),
+};
+
+const JOURNAL_RULES = ["journal-emergency", "journal-alert", "journal-critical"];
+
+function dockerLevel(message, format) {
+  const text = message.trim();
+  if (format === "json") {
+    if (text[0] !== "{") return null;
+    try {
+      const object = JSON.parse(text);
+      return Object.hasOwn(object, "level") && typeof object.level === "string" ? object.level.toLowerCase() : null;
+    } catch {
+      return null;
+    }
+  }
+  // Parse the whole logfmt line, including quoted values. Never infer a
+  // level from text embedded inside another field or from a malformed line.
+  const field = /([A-Za-z_][A-Za-z0-9_.-]*)=("(?:[^"\\\r\n]|\\[^\r\n])*"|[^\s"=]*)(?:[ \t]+|$)/y;
+  let level = null;
+  while (field.lastIndex < text.length) {
+    const parsed = field.exec(text);
+    if (!parsed) return null;
+    if (parsed[1] === "level") {
+      if (level !== null) return null;
+      const value = parsed[2];
+      level = (value[0] === '"' ? value.slice(1, -1) : value).toLowerCase();
+    }
+  }
+  return level;
+}
+
+function attentionRule(source, record, format) {
+  if (source.startsWith("journal:")) {
+    const expectedStream = source.endsWith("/kernel") ? "kernel" : "journal";
+    return record.stream === expectedStream ? JOURNAL_RULES[record.meta?.priority] : null;
+  }
+  if (!format || record.truncated || !["stdout", "stderr", "tty"].includes(record.stream)) return null;
+  const level = dockerLevel(record.message, format);
+  if (level === "fatal") return "docker-fatal";
+  if (level === "critical") return "docker-critical";
+  return null;
+}
+
+function recordAttention(row, a, record, seq, state) {
+  const rule = attentionRule(a.source, record, state.format);
+  if (!rule) return;
+  // Native identity only. Text, severity and millisecond timestamps are not
+  // identities; independent repeated occurrences must all count.
+  if (record.position) {
+    const position = createHash("sha256").update(record.position).digest("base64url");
+    if (!attention.position.run(a.agentId, row.system, a.source, position, a.now).changes) return;
+    state.addedPosition = true;
+  }
+  const code = rule.startsWith("journal-") ? record.meta?.messageId ?? "" : "";
+  const existing = attention.episode.get(a.agentId, a.source, rule, code);
+  if (existing && a.now - existing.last_seen < ATTENTION_QUIET_MS) {
+    attention.repeat.run(a.now, seq, existing.id);
+    return;
+  }
+  state.openedGroup = true;
+  const preferences = state.preferences ??= attention.notifications.get(row.system) ?? { enabled: 0, last_sent: null };
+  const historical = !record.position || record.historical || a.gap === "cursor" || a.gap === "reset" || record.time === null ||
+    Math.abs(a.now - record.time) > ATTENTION_FRESH_MS;
+  const notification = !preferences.enabled ? "off"
+    : !a.allowSystemAlerts ? "system-disabled"
+    : historical ? "historical"
+    : preferences.last_sent !== null && a.now - preferences.last_sent < ATTENTION_QUIET_MS ? "rate-limited"
+    : "attempted";
+  const { lastInsertRowid: id } = attention.open.run(
+    a.agentId, row.system, a.source, row.name, rule, code, a.now, a.now, seq, seq, notification,
+  );
+  if (notification === "attempted") {
+    attention.reserve.run(a.now, row.system);
+    preferences.last_sent = a.now;
+    state.notification = { id, system: row.system, rule };
+  }
+}
 
 const ops = {
   createAccess(a) {
@@ -380,6 +553,9 @@ const ops = {
           if (state === "approved-reusable") statements.activateAccess.run(a.agentId, row.source);
           else ready.push({ row, source });
         }
+      }
+      for (const { source, grant_id: grant } of attention.formats.all(a.agentId)) {
+        if (grants.get(source) !== grant) attention.removeFormat.run(a.agentId, source);
       }
 
       for (const ended of statements.unconfirmedOfAgent.all(a.agentId)) {
@@ -511,8 +687,11 @@ const ops = {
       if (gap) {
         statements.insertGap.run(row.system, a.agentId, a.source, a.session, a.now, a.now, gap);
       }
+      const triage = {
+        format: a.source.startsWith("docker:") ? attention.format.get(a.agentId, a.source, row.grant_id)?.format : null,
+      };
       for (const r of a.records) {
-        statements.insertRecord.run(
+        const inserted = statements.insertRecord.run(
           row.system,
           a.agentId,
           a.source,
@@ -526,9 +705,65 @@ const ops = {
           r.bytes,
           r.meta ? JSON.stringify(r.meta) : null,
         );
+        recordAttention(row, a, r, Number(inserted.lastInsertRowid), triage);
       }
-      return { status: "accepted", accepted: a.records.length };
+      if (triage.openedGroup) attention.capGroups.run(MAX_ATTENTION_GROUPS);
+      if (triage.addedPosition) attention.capPositions.run(MAX_ATTENTION_POSITIONS);
+      let notification;
+      if (triage.notification) {
+        const { id, system, rule } = triage.notification;
+        notification = { system, rule, count: attention.count.get(id).occurrences };
+      }
+      return { status: "accepted", accepted: a.records.length, notification };
     });
+  },
+
+  attentionSummary(a) {
+    return attention.summary.get(a.now - a.maxAgeMs);
+  },
+
+  attentionList(a) {
+    const floor = a.now - a.maxAgeMs;
+    const rows = attention.list.all(floor, floor, a.acknowledged ? 1 : 0, floor, a.before ?? Number.MAX_SAFE_INTEGER, a.limit + 1);
+    const more = rows.length > a.limit;
+    if (more) rows.pop();
+    return {
+      groups: rows.map((g) => ({
+        id: g.id,
+        system: g.system,
+        source: g.source,
+        sourceName: g.name,
+        rule: g.rule,
+        code: g.code || null,
+        firstSeen: g.first_seen,
+        lastSeen: g.last_seen,
+        count: g.occurrences,
+        evidence: g.newest_evidence ?? g.oldest_evidence ?? null,
+        acknowledgedAt: g.acknowledged_at,
+        notification: g.notification,
+      })),
+      older: more ? rows.at(-1).id : null,
+    };
+  },
+
+  acknowledgeAttention(a) {
+    return Boolean(attention.acknowledge.run(a.now, a.id, a.now - a.maxAgeMs).changes);
+  },
+
+  attentionSettings(a) {
+    return {
+      notifications: attention.notifications.get(a.system)?.enabled === 1,
+      formats: attention.formats.all(a.agentId).map(({ source, grant_id, format }) => ({ source, grant: grant_id, format })),
+    };
+  },
+
+  setAttentionNotifications(a) {
+    attention.setNotifications.run(a.system, a.enabled ? 1 : 0);
+  },
+
+  setAttentionFormat(a) {
+    if (a.format === "off") attention.removeFormat.run(a.agentId, a.source);
+    else attention.setFormat.run(a.agentId, a.system, a.source, a.grant, a.format);
   },
 
   /**
@@ -613,8 +848,8 @@ const ops = {
     const floor = a.now - a.maxAgeMs;
     const focus = statements.record.get(a.system, a.around, floor);
     if (!focus) return { entries: [], focus: null };
-    const older = statements.contextOlder.all(a.system, focus.source, focus.seq, floor, a.count);
-    const newer = statements.contextNewer.all(a.system, focus.source, focus.seq, floor, a.count).reverse();
+    const older = statements.contextOlder.all(a.system, focus.source, focus.agent_id, focus.seq, floor, a.count);
+    const newer = statements.contextNewer.all(a.system, focus.source, focus.agent_id, focus.seq, floor, a.count).reverse();
     return { entries: [...newer, focus, ...older].map(entry), focus: focus.seq };
   },
 
@@ -649,8 +884,10 @@ const ops = {
       const batches = Number(statements.expireBatches.run(cutoff, a.limit).changes);
       const sessions = Number(statements.expireSessions.run(cutoff, cutoff).changes);
       statements.expireGaps.run(cutoff);
-      statements.expireAccess.run(a.now - ACCESS_RETENTION_MS, a.limit);
-      return { records, batches, sessions, more: records === a.limit || batches === a.limit };
+      const access = Number(statements.expireAccess.run(a.now - ACCESS_RETENTION_MS, a.limit).changes);
+      const groups = Number(attention.expireGroups.run(cutoff, a.limit).changes);
+      const positions = Number(attention.expirePositions.run(cutoff, a.limit).changes);
+      return { records, batches, sessions, more: [records, batches, access, groups, positions].includes(a.limit) };
     });
   },
 
@@ -661,6 +898,7 @@ const ops = {
       statements.deleteSessions.run(a.system);
       statements.deleteGaps.run(a.system);
       statements.deleteAccessOfSystem.run(a.system);
+      for (const remove of attention.deleteSystem) remove.run(a.system);
       return { records };
     });
   },

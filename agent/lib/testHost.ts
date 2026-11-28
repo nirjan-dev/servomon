@@ -339,6 +339,8 @@ export type BatchRecord = {
   severity: string;
   message: string;
   truncated: boolean;
+  position?: string;
+  historical?: boolean;
   meta?: { unit?: string | null; boot?: string | null; priority?: number | null; messageId?: string | null };
 };
 export type BatchBody = { batch: string; session: string; source: string; dropped: number; gap?: string; records: BatchRecord[] };
@@ -349,6 +351,7 @@ export type DaemonOptions = {
   /** Sessions the fake server returns on each sync. */
   sessions?: (sync: SyncBody) => CaptureSession[];
   review?: (request: Request) => Response | Promise<Response>;
+  attentionPositions?: boolean;
   /** HTTP status for an upload; default 200. Every upload is recorded either way. */
   batchStatus?: (body: BatchBody, attempt: number) => number;
 };
@@ -391,7 +394,7 @@ export function startDaemon(host: Host, options: DaemonOptions = {}): Daemon {
         return new Response(null, { status: 503 });
       }
       syncs.push({ authorization: req.headers.get("authorization"), body });
-      return Response.json({ syncedAt: Date.now(), revision: body.revision, sessions });
+      return Response.json({ syncedAt: Date.now(), revision: body.revision, sessions, attentionPositions: options.attentionPositions });
     }
     if (path === "/api/logs/batch" && req.method === "POST") {
       const body: BatchBody = await req.json();

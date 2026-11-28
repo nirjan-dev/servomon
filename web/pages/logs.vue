@@ -6,6 +6,7 @@ import type { NavigationMenuItem } from "@nuxt/ui";
 const views: NavigationMenuItem[] = [
   { label: "Browse", icon: "i-lucide-text-search", to: "/logs/browse" },
   { label: "Sources", icon: "i-lucide-list-tree", to: "/logs/sources" },
+  { label: "Needs attention", icon: "i-lucide-circle-alert", to: "/logs/attention" },
 ];
 </script>
 
