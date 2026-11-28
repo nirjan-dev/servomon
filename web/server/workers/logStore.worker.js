@@ -924,12 +924,16 @@ const ops = {
   },
 
   setAttentionNotifications(a) {
+    if (statements.retired.get(a.agentId)) return false;
     attention.setNotifications.run(a.system, a.enabled ? 1 : 0);
+    return true;
   },
 
   setAttentionFormat(a) {
+    if (statements.retired.get(a.agentId)) return false;
     if (a.format === "off") attention.removeFormat.run(a.agentId, a.source);
     else attention.setFormat.run(a.agentId, a.system, a.source, a.grant, a.format);
+    return true;
   },
 
   /**

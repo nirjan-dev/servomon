@@ -88,10 +88,13 @@ test("an Always-filled enrollment sheds new Debug and the fleet Debug share is a
   const busy = await host(base, "storage-fully-committed", [source("a", "always"), source("b", "debug", "timed")]);
   const always = await busy.capture(id("a"), "always");
   const debug = await busy.capture(id("b"), "debug");
+  assert.equal((await call(base, "/api/logs/attention/settings", {
+    method: "PUT", auth: BASIC, json: { system: busy.system, source: debug.source, format: "logfmt" },
+  })).status, 200);
   await flood(busy, always, 300);
   const retainedBefore = (await query(base, busy.system, { source: always.source })).body.entries;
   const batch = randomUUID();
-  const debugRecords = Array.from({ length: 7 }, () => record("x".repeat(8000)));
+  const debugRecords = Array.from({ length: 7 }, () => record(`level=critical filler=${"x".repeat(8000)}`));
   const refused = await busy.upload(debug, debugRecords, batch);
   assert.equal(refused.status, 200);
   assert.equal(refused.body.accepted, 0);
@@ -99,6 +102,7 @@ test("an Always-filled enrollment sheds new Debug and the fleet Debug share is a
   assert.equal((await busy.upload(debug, debugRecords, batch)).body.duplicate, true);
   assert.deepEqual((await query(base, busy.system, { source: always.source })).body.entries, retainedBefore);
   assert.equal((await retained(base, busy.system)).sources.find((row) => row.source === debug.source).storageDropped, 7);
+  assert.deepEqual((await call(base, "/api/logs/attention/summary", { auth: BASIC })).body, { groups: 0, systems: 0 });
 
   const systems = [];
   const fleetAgents = [];
@@ -182,11 +186,21 @@ test("Confirmed purge fences old uploads and cursors, leaves sibling evidence, a
   const agent = await host(base, "storage-purge", [source("a", "backup"), source("b", "sibling")]);
   const active = await agent.capture(id("a"), "debug");
   const sibling = await agent.capture(id("b"), "always");
-  const sameText = [record("identical evidence")];
+  const settings = (patch) => call(base, "/api/logs/attention/settings", { method: "PUT", auth: BASIC, json: { system: agent.system, ...patch } });
+  const preferences = () => call(base, `/api/logs/attention/settings?system=${agent.system}`, { auth: BASIC });
+  const groups = async () => (await call(base, "/api/logs/attention", { auth: BASIC })).body.groups;
+  for (const session of [active, sibling]) assert.equal((await settings({ source: session.source, format: "logfmt" })).status, 200);
+  assert.equal((await settings({ notifications: true })).status, 200);
+  const position = "1000000000:1";
+  const sameText = [{ ...record("level=critical evidence=identical"), position }];
   const batch = randomUUID();
   assert.equal((await agent.upload(active, sameText, batch)).body.accepted, 1);
   assert.equal((await agent.upload(sibling, sameText)).body.accepted, 1);
   const before = (await query(base, agent.system, { source: active.source })).body.entries[0].seq;
+  const originalGroups = await groups();
+  assert.equal(originalGroups.length, 2);
+  const purgedGroup = originalGroups.find((group) => group.source === active.source);
+  assert.equal(purgedGroup.evidence, before);
   assert.equal((await purge(base, agent.system, active.source, true, bearer(agent.token))).status, 401);
   assert.equal((await purge(base, agent.system, active.source, false)).status, 400);
   assert.equal((await purge(base, agent.system, active.source, true)).status, 200);
@@ -195,6 +209,10 @@ test("Confirmed purge fences old uploads and cursors, leaves sibling evidence, a
   assert.equal((await query(base, agent.system, { around: before })).body.focus, null);
   assert.equal((await query(base, agent.system, { source: active.source, before })).status, 409);
   assert.deepEqual((await query(base, agent.system)).body.entries.map((entry) => entry.source), [sibling.source]);
+  assert.deepEqual((await groups()).map((group) => group.source), [sibling.source]);
+  assert.deepEqual((await preferences()).body, {
+    notifications: true, formats: { [active.source]: "logfmt", [sibling.source]: "logfmt" },
+  });
   const replacement = (await agent.sync()).body.sessions.find((item) => item.source === active.source);
   assert.notEqual(replacement.session, active.session);
   assert.equal(replacement.runStartedAt, active.startedAt);
@@ -202,7 +220,13 @@ test("Confirmed purge fences old uploads and cursors, leaves sibling evidence, a
   assert.equal(replacement.until, active.until);
   assert.equal(replacement.mode, active.mode);
   assert.ok(replacement.startedAt >= active.startedAt);
-  assert.equal((await agent.upload(replacement, [record("fresh logs")])).body.accepted, 1);
+  // At the new transport generation, a fresh event may reuse a cleared
+  // native position. The old group and old context never come back.
+  const fresh = [{ ...record("level=critical evidence=fresh"), position }];
+  assert.equal((await agent.upload(replacement, fresh)).body.accepted, 1);
+  const freshGroup = (await groups()).find((group) => group.source === active.source);
+  assert.ok(freshGroup.id !== purgedGroup.id && freshGroup.evidence > before);
+  assert.equal((await query(base, agent.system, { around: freshGroup.evidence })).body.entries[0].message, fresh[0].message);
 
   assert.equal((await call(base, `/api/agents/${agent.agentId}`, { method: "DELETE", auth: BASIC })).status, 200);
   assert.equal((await agent.upload(replacement, [record("removed enrollment")])).status, 401);
@@ -211,4 +235,6 @@ test("Confirmed purge fences old uploads and cursors, leaves sibling evidence, a
   const next = await host(base, agent.system, [source("a", "backup")]);
   assert.deepEqual((await next.sync()).body.sessions, []);
   assert.deepEqual((await query(base, agent.system)).body.entries, []);
+  assert.deepEqual(await groups(), []);
+  assert.deepEqual((await preferences()).body, { notifications: false, formats: {} });
 });

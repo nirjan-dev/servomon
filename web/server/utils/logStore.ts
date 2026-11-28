@@ -227,10 +227,10 @@ export const logStore = {
     request<{ notifications: boolean; formats: { source: string; format: Exclude<AttentionFormat, "off"> }[] }>(
       "attentionSettings", { system, agentId },
     ),
-  setAttentionNotifications: (system: string, enabled: boolean) =>
-    request<void>("setAttentionNotifications", { system, enabled }),
+  setAttentionNotifications: (system: string, agentId: string, enabled: boolean) =>
+    request<boolean>("setAttentionNotifications", { system, agentId, enabled }),
   setAttentionFormat: (args: { agentId: string; system: string; source: string; grant: string; format: AttentionFormat }) =>
-    request<void>("setAttentionFormat", args),
+    request<boolean>("setAttentionFormat", args),
   query: (args: QueryArgs & { scanLimit: number; maxBytes: number }) =>
     request<QueryPage | null>("query", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
   context: (args: { system: string; around: number; count: number }) =>
