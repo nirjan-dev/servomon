@@ -107,7 +107,7 @@ export function useFleet() {
   async function removeAgent(agent: Agent) {
     const confirmed = await confirm({
       title: `Remove the agent for ${agent.system}?`,
-      description: "Its token stops working immediately and its connection closes. Stored metrics are kept.",
+      description: "Its token stops working immediately and its connection closes. Stored metrics and captured logs are kept.",
       confirmLabel: "Remove agent",
     });
     if (!confirmed) return;
@@ -125,7 +125,7 @@ export function useFleet() {
   async function deleteSystem(name: string): Promise<boolean> {
     const confirmed = await confirm({
       title: `Delete ${name}?`,
-      description: "Deletes its stored metrics, alert setting, log source list and agent enrollment. This can't be undone.",
+      description: "Deletes its stored metrics, alert setting, log source list, captured logs and agent enrollment. This can't be undone.",
       confirmLabel: "Delete system",
     });
     if (!confirmed) return false;

@@ -2,3 +2,8 @@ deno.lock
 .env
 # Compiled agent binary ships via GitHub Releases, not git
 dist/
+# Local log policy and capture state written by `deno task dev` (cwd = agent dir)
+log-sources.json
+log-sources.lock
+log-sync.json
+log-checkpoints.json
