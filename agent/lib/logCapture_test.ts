@@ -263,3 +263,115 @@ Deno.test("a restarted agent resumes after the last delivered record instead of 
     }
   });
 });
+
+Deno.test("Always sessions run only under --allow-capture and never under --timed-only", async () => {
+  await withHost(async (host) => {
+    assertEquals((await cli(host, ["share", sourceId(PROXY_ID), "--timed-only"])).code, 0);
+    assertEquals((await cli(host, ["share", sourceId(BACKUP_ID), "--allow-capture"])).code, 0);
+    const startedAt = Date.now();
+    const daemon = startDaemon(host, {
+      sessions: (sync) => {
+        const proxyGrant = grantOf(sync, sourceId(PROXY_ID));
+        const backupGrant = grantOf(sync, sourceId(BACKUP_ID));
+        return [
+          ...(proxyGrant
+            ? [{ source: sourceId(PROXY_ID), session: SESSION, grant: proxyGrant, mode: "always" as const, startedAt, until: null }]
+            : []),
+          ...(backupGrant
+            ? [{
+              source: sourceId(BACKUP_ID),
+              session: "22222222-2222-4222-8222-222222222222",
+              grant: backupGrant,
+              mode: "always" as const,
+              startedAt,
+              until: null,
+            }]
+            : []),
+        ];
+      },
+    });
+    try {
+      await waitForStream(host, daemon, BACKUP_ID);
+      await host.engine.emit(BACKUP_ID, "stdout", ["backup line\n"], nsAt(Date.now()));
+      await daemon.waitFor(() => accepted(daemon).length === 1, "Always record is uploaded");
+      assertEquals(accepted(daemon).map((r) => r.message), ["backup line"]);
+      assertEquals(host.engine.openLogStreams(PROXY_ID), 0, "timed-only grant never allows Always");
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
+Deno.test("a disconnected reader stops when its lease expires and does not backfill the missed interval on reconnect", async () => {
+  await withHost(async (host) => {
+    assertEquals((await cli(host, ["share", sourceId(BACKUP_ID), "--allow-capture"])).code, 0);
+    const startedAt = Date.now();
+    let disconnected = false;
+    const daemon = startDaemon(host, {
+      sessions: (sync) => {
+        if (disconnected) throw new Error("server unreachable");
+        const grant = grantOf(sync, sourceId(BACKUP_ID));
+        const now = Date.now();
+        return grant
+          ? [{ source: sourceId(BACKUP_ID), session: SESSION, grant, mode: "always" as const, startedAt, until: null, leaseUntil: now + 3_000 }]
+          : [];
+      },
+      batchStatus: () => (disconnected ? 503 : 200),
+    });
+    try {
+      await waitForStream(host, daemon, BACKUP_ID);
+      const t0 = nsAt(Date.now());
+      await host.engine.emit(BACKUP_ID, "stdout", ["before disconnect\n"], t0);
+      await daemon.waitFor(() => accepted(daemon).length === 1, "first record delivered");
+
+      // Disconnect the server: the lease expires in 3 s and the reader must close.
+      disconnected = true;
+      await daemon.waitFor(() => host.engine.openLogStreams(BACKUP_ID) === 0, "reader stops at lease expiry", 8_000);
+      await host.engine.emit(BACKUP_ID, "stdout", ["during disconnect\n"], nsAt(Date.now()));
+
+      // Reconnect: the server renews the Always lease; the agent reopens from now without backfilling the gap.
+      const reconnectedAt = Date.now();
+      disconnected = false;
+      await waitForStream(host, daemon, BACKUP_ID);
+      const resumedSince = Number(host.engine.logRequests.at(-1)!.since) * 1000;
+      assert(resumedSince >= reconnectedAt - 1_000, `resumed from reconnect time, not before gap (since=${resumedSince}, reconnectedAt=${reconnectedAt})`);
+      await host.engine.emit(BACKUP_ID, "stdout", ["after reconnect\n"], nsAt(Date.now()));
+      await daemon.waitFor(() => accepted(daemon, () => true).some((r) => r.message === "after reconnect"), "resumed record delivered");
+      assertEquals(
+        accepted(daemon).map((r) => r.message).filter((m) => m !== " during disconnect"),
+        ["before disconnect", "after reconnect"],
+      );
+      assert(!accepted(daemon).some((r) => r.message.includes("during disconnect")), "no backfill across expired lease");
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
+Deno.test("a replaced container reports replacedBy on the missing source and the new container stays Hidden and unread", async () => {
+  await withHost(async (host) => {
+    assertEquals((await cli(host, ["share", sourceId(BACKUP_ID), "--allow-capture"])).code, 0);
+    const newBackupId = "d".repeat(64);
+    host.engine.containers = host.engine.containers.map((c) => (c.Id === BACKUP_ID ? { ...c, Id: newBackupId, State: "running" } : c));
+    const daemon = startDaemon(host, {
+      sessions: () => [
+        { source: sourceId(newBackupId), session: SESSION, grant: "any", mode: "always", startedAt: Date.now(), until: null },
+      ],
+    });
+    try {
+      const synced = await daemon.waitForSync((s) => s.body.sources.some((src) => src.id === sourceId(BACKUP_ID)));
+      const oldSource = synced.body.sources.find((src) => src.id === sourceId(BACKUP_ID)) as
+        & SyncBody["sources"][number]
+        & { state?: string; replacedBy?: string };
+      assertEquals(oldSource.state, "missing");
+      assertEquals(oldSource.replacedBy, sourceId(newBackupId));
+      assert(!synced.body.sources.some((src) => src.id === sourceId(newBackupId)), "replacement container stays Hidden");
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 1_500);
+      await promise;
+      assertEquals(host.engine.openLogStreams(newBackupId), 0, "replacement container never inherits grant");
+    } finally {
+      await daemon.stop();
+    }
+  });
+});

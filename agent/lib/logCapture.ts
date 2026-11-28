@@ -24,7 +24,16 @@ import { type DockerLogLine, followDockerLogs, LogStreamError, type LogStreamNam
 import { type CaptureReport, MAX_SESSION_MS, type Policy } from "./logSources.ts";
 
 /** A capture session as the server lists it on sync. */
-export type CaptureSession = { source: string; session: string; grant: string; startedAt: number; until: number };
+export type CaptureSession = {
+  source: string;
+  session: string;
+  grant: string;
+  mode?: "debug" | "always";
+  startedAt: number;
+  until: number | null;
+  leaseUntil?: number;
+};
+export const MAX_LEASE_MS = 60_000;
 
 export type Severity = "emergency" | "alert" | "critical" | "error" | "warning" | "notice" | "info" | "debug" | "unknown";
 
@@ -108,12 +117,18 @@ type Queued = { record: UploadRecord; timeNs: bigint | null; bytes: number };
 type Reader = {
   session: CaptureSession;
   containerId: string;
+  /** Session start or lease-recovery time (no backfill before this). */
+  startAtMs: number;
   deadline: number;
+  leaseUntil: number;
+  leaseTimer?: Parameters<typeof clearTimeout>[0];
+  deadlineTimer?: Parameters<typeof clearTimeout>[0];
   abort: AbortController;
   report: CaptureReport;
   queue: Queued[];
   queuedBytes: number;
   dropped: number;
+  gap: "lease" | "cursor" | null;
   /**
    * Newest engine timestamp read (queued or delivered). A reopened stream
    * starts there and skips lines up to it, which the engine replays; lines
@@ -124,12 +139,14 @@ type Reader = {
   done: Promise<void>;
 };
 
-type Batch = { id: string; reader: Reader; count: number; body: string; lastNs: bigint | null; dropped: number };
+type Batch = { id: string; reader: Reader; count: number; body: string; lastNs: bigint | null; dropped: number; gap: "lease" | "cursor" | null };
 
 export function startLogCapture(options: LogCaptureOptions): LogCapture {
   const readers = new Map<string, Reader>();
   /** Sessions that ended here (deadline, rejection): never reopened, even if a stale sync still lists them. */
   const finished = new Set<string>();
+  /** Sessions whose 60 s lease lapsed while disconnected; if renewed later, start from renewal time (never backfill). */
+  const leaseExpired = new Set<string>();
   let client = Deno.createHttpClient({});
   let stopped = false;
   let inflight: Batch | null = null;
@@ -178,7 +195,7 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
     const { signal } = reader.abort;
     while (!signal.aborted) {
       const replayedThrough = reader.lastNs;
-      const sinceNs = replayedThrough ?? BigInt(reader.session.startedAt) * 1_000_000n;
+      const sinceNs = replayedThrough ?? BigInt(reader.startAtMs) * 1_000_000n;
       let wait = REOPEN_MS;
       try {
         await followDockerLogs({
@@ -202,27 +219,66 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
     }
   }
 
-  function start(session: CaptureSession, containerId: string, deadline: number): void {
+  function scheduleLease(reader: Reader, leaseUntil: number): void {
+    reader.leaseUntil = leaseUntil;
+    clearTimeout(reader.leaseTimer);
+    reader.leaseTimer = setTimeout(() => endLease(reader), Math.max(0, leaseUntil - Date.now()));
+  }
+
+  function start(session: CaptureSession, containerId: string, deadline: number, leaseUntil: number): void {
     const abort = new AbortController();
-    const checkpoint = checkpoints[session.session];
+    const afterExpiredLease = leaseExpired.delete(session.session);
+    const saved = afterExpiredLease ? undefined : checkpoints[session.session];
+    const checkpointLeaseExpired = saved !== undefined && saved.leaseUntil < Date.now();
+    const checkpoint = !saved || checkpointLeaseExpired ? undefined : saved.ns;
+    const resumedAfterGap = afterExpiredLease || checkpointLeaseExpired;
+    const startAtMs = resumedAfterGap ? Date.now() : session.startedAt;
     const reader: Reader = {
       session,
       containerId,
+      startAtMs,
       deadline,
+      leaseUntil,
       abort,
       report: { session: session.session, state: "waiting" },
       queue: [],
       queuedBytes: 0,
       dropped: 0,
+      gap: resumedAfterGap ? "lease" : null,
       lastNs: checkpoint ? BigInt(checkpoint) : null,
       firstQueuedAt: 0,
       done: Promise.resolve(),
     };
     readers.set(session.session, reader);
-    const timer = setTimeout(() => end(reader, "deadline"), Math.max(0, deadline - Date.now()));
-    abort.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+    if (Number.isFinite(deadline)) {
+      reader.deadlineTimer = setTimeout(() => end(reader, "deadline"), Math.max(0, deadline - Date.now()));
+    }
+    scheduleLease(reader, leaseUntil);
+    abort.signal.addEventListener("abort", () => {
+      clearTimeout(reader.deadlineTimer);
+      clearTimeout(reader.leaseTimer);
+    }, { once: true });
     reader.done = run(reader).catch((error) => log.warn("log capture reader error", { error }));
-    log.info("log capture started", { source: session.source, session: session.session, until: new Date(deadline).toISOString() });
+    log.info("log capture started", {
+      source: session.source,
+      session: session.session,
+      until: Number.isFinite(deadline) ? new Date(deadline).toISOString() : "always",
+    });
+    options.onChange();
+  }
+
+  /** Stops a reader whose 60 s lease expired without renewal; allows resumption from reconnect time if renewed later. */
+  function endLease(reader: Reader): void {
+    if (readers.get(reader.session.session) !== reader) return;
+    readers.delete(reader.session.session);
+    leaseExpired.add(reader.session.session);
+    delete checkpoints[reader.session.session];
+    saveCheckpoints();
+    reader.abort.abort();
+    reader.queue = [];
+    reader.queuedBytes = 0;
+    if (inflight?.reader === reader) inflight = null;
+    log.info("log capture paused: lease expired", { source: reader.session.source, session: reader.session.session });
     options.onChange();
   }
 
@@ -231,6 +287,8 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
     if (readers.get(reader.session.session) !== reader) return;
     readers.delete(reader.session.session);
     finished.add(reader.session.session);
+    delete checkpoints[reader.session.session];
+    saveCheckpoints();
     reader.abort.abort();
     reader.queue = [];
     reader.queuedBytes = 0;
@@ -245,7 +303,13 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
       .filter((r) => r.queue.length && (force || r.queuedBytes >= MAX_BATCH_BYTES || Date.now() - r.firstQueuedAt >= BATCH_DELAY_MS))
       .sort((a, b) => a.firstQueuedAt - b.firstQueuedAt)[0];
     if (!ready) return null;
-    const envelope = { batch: crypto.randomUUID(), session: ready.session.session, source: ready.session.source, dropped: ready.dropped };
+    const envelope = {
+      batch: crypto.randomUUID(),
+      session: ready.session.session,
+      source: ready.session.source,
+      dropped: ready.dropped,
+      ...(ready.gap ? { gap: ready.gap } : {}),
+    };
     let size = new TextEncoder().encode(JSON.stringify({ ...envelope, records: [] })).length;
     const records: UploadRecord[] = [];
     let lastNs: bigint | null = null;
@@ -256,7 +320,15 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
       size += item.bytes;
       if (item.timeNs !== null) lastNs = item.timeNs;
     }
-    return { id: envelope.batch, reader: ready, count: records.length, body: JSON.stringify({ ...envelope, records }), lastNs, dropped: ready.dropped };
+    return {
+      id: envelope.batch,
+      reader: ready,
+      count: records.length,
+      body: JSON.stringify({ ...envelope, records }),
+      lastNs,
+      dropped: ready.dropped,
+      gap: ready.gap,
+    };
   }
 
   function acknowledge(batch: Batch): void {
@@ -264,9 +336,10 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
     const sent = reader.queue.splice(0, batch.count);
     for (const item of sent) reader.queuedBytes -= item.bytes;
     reader.dropped -= batch.dropped;
+    if (batch.gap && reader.gap === batch.gap) reader.gap = null;
     if (reader.queue.length) reader.firstQueuedAt = Date.now() - BATCH_DELAY_MS;
     if (batch.lastNs !== null) {
-      checkpoints[reader.session.session] = batch.lastNs.toString();
+      checkpoints[reader.session.session] = { ns: batch.lastNs.toString(), leaseUntil: reader.leaseUntil };
       saveCheckpoints();
     }
   }
@@ -344,21 +417,38 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
     reconcile(sessions, policy) {
       if (stopped) return;
       const now = Date.now();
-      const wanted = new Map<string, { session: CaptureSession; containerId: string; deadline: number }>();
+      const wanted = new Map<string, { session: CaptureSession; containerId: string; deadline: number; leaseUntil: number }>();
       for (const id of finished) if (!sessions.some((s) => s.session === id)) finished.delete(id);
       for (const session of sessions) {
         const entry = policy.sources[session.source];
-        const maxMs = entry ? MAX_SESSION_MS[entry.exposure] : undefined;
-        if (!entry || !maxMs || entry.grant !== session.grant || entry.kind !== "docker") continue;
-        const deadline = Math.min(session.until, session.startedAt + maxMs);
+        if (!entry || entry.grant !== session.grant || entry.kind !== "docker") continue;
+        const mode = session.mode ?? (session.until === null ? "always" : "debug");
+        let deadline: number;
+        if (mode === "always") {
+          if (entry.exposure !== "capture") continue;
+          deadline = Number.POSITIVE_INFINITY;
+        } else {
+          const maxMs = MAX_SESSION_MS[entry.exposure];
+          if (!maxMs || session.until === null) continue;
+          deadline = Math.min(session.until, session.startedAt + maxMs);
+        }
         if (deadline <= now) continue;
-        wanted.set(session.session, { session, containerId: entry.containerId, deadline });
+        const rawLease = typeof session.leaseUntil === "number" ? session.leaseUntil : now + MAX_LEASE_MS;
+        const leaseUntil = Math.min(deadline, rawLease, now + MAX_LEASE_MS);
+        if (leaseUntil <= now) continue;
+        wanted.set(session.session, { session, containerId: entry.containerId, deadline, leaseUntil });
       }
       for (const reader of [...readers.values()]) {
         if (!wanted.has(reader.session.session)) end(reader, "no longer granted or requested");
       }
       for (const [id, want] of wanted) {
-        if (!readers.has(id) && !finished.has(id)) start(want.session, want.containerId, want.deadline);
+        const existing = readers.get(id);
+        if (existing) {
+          existing.session = want.session;
+          scheduleLease(existing, want.leaseUntil);
+        } else if (!finished.has(id)) {
+          start(want.session, want.containerId, want.deadline, want.leaseUntil);
+        }
       }
     },
     reports() {
@@ -376,14 +466,25 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
   };
 }
 
-function readCheckpoints(dir: string): Record<string, string> {
+type CheckpointEntry = { ns: string; leaseUntil: number };
+
+function readCheckpoints(dir: string): Record<string, CheckpointEntry> {
   try {
     const parsed = JSON.parse(Deno.readTextFileSync(`${dir}/${CHECKPOINT_FILE}`));
     if (parsed && typeof parsed === "object") {
-      return Object.fromEntries(Object.entries(parsed).filter(([, v]) => typeof v === "string" && /^\d{1,25}$/.test(v as string))) as Record<
-        string,
-        string
-      >;
+      const out: Record<string, CheckpointEntry> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "string" && /^\d{1,25}$/.test(v)) {
+          out[k] = { ns: v, leaseUntil: Date.now() + MAX_LEASE_MS };
+        } else if (
+          v && typeof v === "object" &&
+          typeof (v as CheckpointEntry).ns === "string" && /^\d{1,25}$/.test((v as CheckpointEntry).ns) &&
+          typeof (v as CheckpointEntry).leaseUntil === "number"
+        ) {
+          out[k] = { ns: (v as CheckpointEntry).ns, leaseUntil: (v as CheckpointEntry).leaseUntil };
+        }
+      }
+      return out;
     }
   } catch {
     // none yet

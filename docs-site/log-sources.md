@@ -9,7 +9,7 @@ servomon-agent logs scan                               # list local candidates; 
 servomon-agent logs manage                             # interactive picker: find, list, permit capture or hide, review, apply
 servomon-agent logs share <source-id> --list-only      # list one or more exact sources
 servomon-agent logs share <source-id> --timed-only     # also allow Debug sessions of up to 1 hour
-servomon-agent logs share <source-id> --allow-capture  # also allow Debug sessions of up to 4 hours
+servomon-agent logs share <source-id> --allow-capture  # also allow Debug up to 4 hours and continuous Always capture
 servomon-agent logs remove <source-id>                 # hide them again and stop any capture
 servomon-agent logs status                             # what this host shares, and the last dashboard sync
 ```
@@ -27,7 +27,7 @@ If the user can't read the Docker socket, the scan says **Docker inventory unava
 | **Hidden** (default) | Servomon doesn't know the source exists. |
 | **List only** | The dashboard lists the source's name, kind and state under **Logs › Sources**. Log contents are not read or uploaded. Every operator of the server can see listed sources. |
 | **Timed only** (`--timed-only`) | Listed, and operators may capture the container's output in Debug sessions of at most 1 hour each. |
-| **Allow capture** (`--allow-capture`) | Listed, and operators may capture its output in Debug sessions of 15 minutes, 1 hour or 4 hours. |
+| **Allow capture** (`--allow-capture`) | Listed, and operators may capture its output in Debug sessions of 15 minutes, 1 hour or 4 hours, or continuously with **Always**. |
 
 Capture permission never starts capture: a newly granted source is **Off** until an operator starts a session. Every change of exposure creates a new grant, so a source shared again starts Off and never resumes an earlier session. Captured output is kept on the server for up to 24 hours, and every operator of the server can read it.
 
@@ -41,15 +41,17 @@ The running agent sends the listed sources to the server on its own route, separ
 
 In **Logs › Sources**, each system shows its listed sources with search, kind and access filters, the collection mode and a link to its logs. A system whose agent can't list Docker shows **Docker inventory unavailable · Set up sharing on host**. A system whose agent hasn't reported sources yet (for example, an older agent) says so instead of showing an empty list.
 
-## Debug capture
+## Debug and Always capture
 
-On a source the host permits, **Debug** (in **Logs › Sources** and in the Browse header) starts a capture for 15 minutes, 1 hour or 4 hours; only durations the grant allows are offered, and the server refuses others. The control shows the time left and the deadline, and what the host reports:
+On a source the host permits, **Debug** (in **Logs › Sources** and in the Browse header) starts a capture for 15 minutes, 1 hour or 4 hours; **Always** (available only under `--allow-capture`) collects continuously across browser closes and restarts until turned off or the host revokes access. Only modes and durations the grant allows are offered, and the server refuses others. The control shows the requested mode versus what the host applied:
 
 - **Pending on host**: the agent hasn't picked the session up yet (it checks in every 15 seconds).
-- **Collecting** / **Waiting for container**: the agent is reading the container's output, or will as soon as it runs again.
+- **Applied: Collecting** / **Applied: Waiting for container**: the agent is reading the container's output, or will as soon as it runs again.
+- **Stop pending on host**: **Stop now** took effect on the server (new uploads are refused immediately) and is waiting for the host's next sync confirmation.
+- **Capture stopped: container replaced · Review replacement**: an **Always** container was recreated under the same name with a new ID. Collection stops, old history stays with the old ID, and the replacement starts **Off** without inheriting the grant.
 - An error such as *The container's logging driver can't be read back*: the container uses a logging driver (for example `none`) that Docker can't replay.
 
-Capture starts when the session starts, not earlier, and doesn't change the application, restart the container or need the browser to stay open. The agent and the server both end the session at its deadline. **Stop now** ends it at once: the server refuses further uploads from that moment and the agent stops reading.
+Capture starts when the session starts, not earlier, and doesn't change the application, restart the container or need the browser to stay open. Each active reader holds a lease renewed at most every 60 seconds on sync; if the server becomes unreachable, the agent stops reading no later than 60 seconds after its last renewal and does not backfill the missed interval on reconnect (the missed interval is recorded as a coverage gap). **Stop now** ends capture at once at the server and shows **Stop pending on host** until confirmed.
 
 The agent reads stdout and stderr (or the combined stream of TTY containers) through the Docker Engine, keeps at most 8 KiB per line (longer lines are marked truncated), redacts well-known credential fields such as `password=` and `Authorization:` headers, and uploads in batches of at most 64 KiB. Arbitrary application output can still contain secrets. Log uploads never count as metric check-ins.
 

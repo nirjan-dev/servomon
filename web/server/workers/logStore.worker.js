@@ -27,9 +27,12 @@ db.exec(`
     grant_id TEXT NOT NULL,
     mode TEXT NOT NULL,
     started_at INTEGER NOT NULL,
-    until INTEGER NOT NULL,
+    until INTEGER,
+    lease_until INTEGER NOT NULL DEFAULT 0,
     ended_at INTEGER,
     end_reason TEXT,
+    stop_confirmed INTEGER NOT NULL DEFAULT 1,
+    replaced_by TEXT,
     applied TEXT,
     applied_reason TEXT
   );
@@ -45,6 +48,20 @@ db.exec(`
     PRIMARY KEY (agent_id, id)
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS batches_received ON batches (received_at);
+  CREATE INDEX IF NOT EXISTS batches_session ON batches (session);
+  CREATE TABLE IF NOT EXISTS gaps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    system TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    session TEXT NOT NULL,
+    from_at INTEGER NOT NULL,
+    to_at INTEGER NOT NULL,
+    reason TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS gaps_source ON gaps (system, source, to_at);
+  CREATE INDEX IF NOT EXISTS gaps_to ON gaps (to_at);
+  PRAGMA user_version = 2;
   CREATE TABLE IF NOT EXISTS records (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     system TEXT NOT NULL,
@@ -62,8 +79,21 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS records_system ON records (system, seq);
   CREATE INDEX IF NOT EXISTS records_source ON records (system, source, seq);
   CREATE INDEX IF NOT EXISTS records_received ON records (received_at);
-  PRAGMA user_version = 1;
+
 `);
+const LEASE_MS = 60_000;
+for (const sql of [
+  "ALTER TABLE sessions ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE sessions ADD COLUMN stop_confirmed INTEGER NOT NULL DEFAULT 1",
+  "ALTER TABLE sessions ADD COLUMN replaced_by TEXT",
+  "ALTER TABLE batches ADD COLUMN gap TEXT",
+]) {
+  try {
+    db.exec(sql);
+  } catch {
+    // already present
+  }
+}
 
 function transaction(fn) {
   db.exec("BEGIN IMMEDIATE");
@@ -77,7 +107,7 @@ function transaction(fn) {
   }
 }
 
-const ACTIVE = "ended_at IS NULL AND until > ?";
+const ACTIVE = "ended_at IS NULL AND (until IS NULL OR until > ?)";
 
 function session(row) {
   return {
@@ -89,7 +119,12 @@ function session(row) {
     grant: row.grant_id,
     mode: row.mode,
     startedAt: row.started_at,
-    until: row.until,
+    until: row.until ?? null,
+    leaseUntil: row.lease_until ?? (row.until ?? row.started_at + LEASE_MS),
+    endedAt: row.ended_at ?? null,
+    endReason: row.end_reason ?? null,
+    stopConfirmed: row.stop_confirmed !== 0,
+    replacedBy: row.replaced_by ?? null,
     applied: row.applied ?? "pending",
     reason: row.applied_reason ?? null,
   };
@@ -115,15 +150,33 @@ const ENTRY_COLUMNS =
 const statements = {
   activeFor: db.prepare(`SELECT * FROM sessions WHERE agent_id = ? AND source = ? AND ${ACTIVE}`),
   activeOfAgent: db.prepare(`SELECT * FROM sessions WHERE agent_id = ? AND ${ACTIVE}`),
-  insertSession: db.prepare(
-    `INSERT INTO sessions (id, agent_id, system, source, name, grant_id, mode, started_at, until)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  unconfirmedOfAgent: db.prepare("SELECT * FROM sessions WHERE agent_id = ? AND ended_at IS NOT NULL AND stop_confirmed = 0"),
+  confirmStop: db.prepare("UPDATE sessions SET stop_confirmed = 1 WHERE id = ?"),
+  expirePastDeadline: db.prepare("UPDATE sessions SET ended_at = until, end_reason = 'expired', stop_confirmed = 1 WHERE agent_id = ? AND ended_at IS NULL AND until IS NOT NULL AND until <= ?"),
+  latestOfAgent: db.prepare(
+    "SELECT * FROM sessions s WHERE agent_id = ? AND started_at = (SELECT max(started_at) FROM sessions WHERE agent_id = s.agent_id AND source = s.source)",
   ),
-  endSession: db.prepare("UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = ?"),
+  insertSession: db.prepare(
+    `INSERT INTO sessions (id, agent_id, system, source, name, grant_id, mode, started_at, until, lease_until, stop_confirmed)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+  ),
+  endSession: db.prepare("UPDATE sessions SET ended_at = ?, end_reason = ?, stop_confirmed = ?, replaced_by = ? WHERE id = ?"),
+  renewLease: db.prepare("UPDATE sessions SET lease_until = ?, applied = ?, applied_reason = ? WHERE id = ?"),
   applied: db.prepare("UPDATE sessions SET applied = ?, applied_reason = ? WHERE id = ?"),
   batch: db.prepare("SELECT 1 FROM batches WHERE agent_id = ? AND id = ?"),
   insertBatch: db.prepare(
-    "INSERT INTO batches (agent_id, id, session, received_at, records, dropped) VALUES (?, ?, ?, ?, ?, ?)",
+    "INSERT INTO batches (agent_id, id, session, received_at, records, dropped, gap) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  ),
+  insertGap: db.prepare(
+    "INSERT INTO gaps (system, agent_id, source, session, from_at, to_at, reason) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  ),
+  gapsOfSystem: db.prepare(
+    "SELECT source, session, from_at, to_at, reason FROM gaps WHERE system = ? AND to_at >= ? ORDER BY from_at DESC LIMIT 200",
+  ),
+  droppedOfSystem: db.prepare(
+    `SELECT s.source AS source, coalesce(sum(b.dropped), 0) AS dropped, max(b.received_at) AS last_batch_at
+     FROM batches b JOIN sessions s ON s.id = b.session
+     WHERE s.system = ? AND b.received_at >= ? GROUP BY s.source`,
   ),
   sessionById: db.prepare(`SELECT * FROM sessions WHERE id = ? AND agent_id = ? AND source = ? AND ${ACTIVE}`),
   insertRecord: db.prepare(
@@ -149,19 +202,24 @@ const statements = {
   expireBatches: db.prepare(
     "DELETE FROM batches WHERE (agent_id, id) IN (SELECT agent_id, id FROM batches WHERE received_at < ? LIMIT ?)",
   ),
-  expireSessions: db.prepare("DELETE FROM sessions WHERE coalesce(ended_at, until) < ?"),
+  expireSessions: db.prepare("DELETE FROM sessions WHERE ended_at IS NOT NULL AND ended_at < ? OR (ended_at IS NULL AND until IS NOT NULL AND until < ?)"),
+  expireGaps: db.prepare("DELETE FROM gaps WHERE to_at < ?"),
   deleteRecords: db.prepare("DELETE FROM records WHERE system = ?"),
   deleteBatches: db.prepare("DELETE FROM batches WHERE session IN (SELECT id FROM sessions WHERE system = ?)"),
   deleteSessions: db.prepare("DELETE FROM sessions WHERE system = ?"),
+  deleteGaps: db.prepare("DELETE FROM gaps WHERE system = ?"),
 };
 
 const ops = {
   /** Starts a session unless the source already has an active one. */
   startSession(a) {
     return transaction(() => {
+      statements.expirePastDeadline.run(a.agentId, a.now);
       const active = statements.activeFor.get(a.agentId, a.source, a.now);
       if (active) return { conflict: true, session: session(active) };
-      statements.insertSession.run(a.id, a.agentId, a.system, a.source, a.name, a.grant, a.mode, a.now, a.now + a.durationMs);
+      const until = a.durationMs == null ? null : a.now + a.durationMs;
+      const leaseUntil = until == null ? a.now + LEASE_MS : Math.min(until, a.now + LEASE_MS);
+      statements.insertSession.run(a.id, a.agentId, a.system, a.source, a.name, a.grant, a.mode, a.now, until, leaseUntil);
       return { conflict: false, session: session(statements.activeFor.get(a.agentId, a.source, a.now)) };
     });
   },
@@ -169,34 +227,69 @@ const ops = {
   /** Ends the source's active session; returns whether there was one. */
   endSession(a) {
     return transaction(() => {
+      statements.expirePastDeadline.run(a.agentId, a.now);
       const active = statements.activeFor.get(a.agentId, a.source, a.now);
       if (!active) return { ended: false };
-      statements.endSession.run(a.now, a.reason, active.id);
+      statements.endSession.run(a.now, a.reason, 0, null, active.id);
       return { ended: true };
     });
   },
 
   /**
    * Agent sync: ends sessions whose host grant changed or was withdrawn,
-   * records what the agent reports it applied, and returns the sessions
-   * still active.
+   * stops Always sessions whose container was replaced or went missing,
+   * confirms stops that the agent is no longer running, renews 60 s leases
+   * on remaining active sessions, and records any disconnect gap if a lease
+   * had lapsed before this sync.
    */
   syncSessions(a) {
     return transaction(() => {
+      statements.expirePastDeadline.run(a.agentId, a.now);
+      const sources = new Map((a.sources ?? []).map((s) => [s.id, s]));
       const grants = new Map(a.grants);
       const reported = a.captures ? new Map(a.captures.map((c) => [c.session, c])) : null;
+
+      for (const ended of statements.unconfirmedOfAgent.all(a.agentId)) {
+        if (!reported || !reported.has(ended.id)) {
+          statements.confirmStop.run(ended.id);
+        }
+      }
+
       const active = [];
       for (const row of statements.activeOfAgent.all(a.agentId, a.now)) {
-        if (grants.get(row.source) !== row.grant_id) {
-          statements.endSession.run(a.now, "revoked", row.id);
+        const synced = sources.get(row.source);
+        const missingOrGone = !synced || synced.state === "missing";
+        if (row.mode === "always" && missingOrGone) {
+          let replacement = synced?.replacedBy ?? null;
+          if (!replacement) {
+            for (const candidate of sources.values()) {
+              if (candidate.id !== row.source && candidate.name === row.name && candidate.state !== "missing") {
+                replacement = candidate.id;
+                break;
+              }
+            }
+          }
+          const reason = replacement ? "replaced" : grants.get(row.source) === row.grant_id ? "missing" : "revoked";
+          const stillRunning = reported && reported.has(row.id);
+          statements.endSession.run(a.now, reason, stillRunning ? 0 : 1, replacement, row.id);
           continue;
         }
-        if (reported) {
-          const capture = reported.get(row.id);
-          statements.applied.run(capture?.state ?? null, capture?.reason ?? null, row.id);
-          row.applied = capture?.state ?? null;
-          row.applied_reason = capture?.reason ?? null;
+        if (grants.get(row.source) !== row.grant_id || (row.mode === "always" && synced?.access !== "capture")) {
+          const stillRunning = reported && reported.has(row.id);
+          statements.endSession.run(a.now, "revoked", stillRunning ? 0 : 1, null, row.id);
+          continue;
         }
+        if (row.lease_until > 0 && row.lease_until < a.now) {
+          statements.insertGap.run(row.system, a.agentId, row.source, row.id, row.lease_until, a.now, "lease");
+        }
+        const leaseUntil = row.until == null ? a.now + LEASE_MS : Math.min(row.until, a.now + LEASE_MS);
+        const capture = reported ? reported.get(row.id) : undefined;
+        const nextApplied = reported ? (capture?.state ?? null) : row.applied;
+        const nextReason = reported ? (capture?.reason ?? null) : row.applied_reason;
+        statements.renewLease.run(leaseUntil, nextApplied, nextReason, row.id);
+        row.lease_until = leaseUntil;
+        row.applied = nextApplied;
+        row.applied_reason = nextReason;
         active.push(session(row));
       }
       return active;
@@ -205,8 +298,54 @@ const ops = {
 
   activeSessions(a) {
     const rows = [];
-    for (const agentId of a.agentIds) rows.push(...statements.activeOfAgent.all(agentId, a.now));
+    for (const agentId of a.agentIds) {
+      statements.expirePastDeadline.run(agentId, a.now);
+      rows.push(...statements.activeOfAgent.all(agentId, a.now));
+    }
     return rows.map(session);
+  },
+
+  catalogOverlay(a) {
+    const floor = a.now - a.maxAgeMs;
+    const active = [];
+    const latest = [];
+    const gaps = [];
+    const stats = [];
+    const retained = [];
+    for (const { agentId, system } of a.agents) {
+      statements.expirePastDeadline.run(agentId, a.now);
+      active.push(...statements.activeOfAgent.all(agentId, a.now).map(session));
+      latest.push(...statements.latestOfAgent.all(agentId).map(session));
+      gaps.push(
+        ...statements.gapsOfSystem.all(system, floor).map((g) => ({
+          system,
+          source: g.source,
+          session: g.session,
+          from: g.from_at,
+          to: g.to_at,
+          reason: g.reason,
+        })),
+      );
+      stats.push(
+        ...statements.droppedOfSystem.all(system, floor).map((d) => ({
+          system,
+          source: d.source,
+          dropped: Number(d.dropped),
+          lastBatchAt: d.last_batch_at ?? null,
+        })),
+      );
+      retained.push(
+        ...statements.retained.all(system, floor).map((r) => ({
+          system,
+          source: r.source,
+          name: r.name,
+          entries: r.entries,
+          oldest: r.oldest,
+          newest: r.newest,
+        })),
+      );
+    }
+    return { active, latest, gaps, stats, retained };
   },
 
   /**
@@ -219,7 +358,12 @@ const ops = {
       if (statements.batch.get(a.agentId, a.batch)) return { status: "duplicate", accepted: 0 };
       const row = statements.sessionById.get(a.session, a.agentId, a.source, a.now);
       if (!row) return { status: "inactive", accepted: 0 };
-      statements.insertBatch.run(a.agentId, a.batch, a.session, a.now, a.records.length, a.dropped);
+      if (row.lease_until > 0 && row.lease_until < a.now) return { status: "inactive", accepted: 0 };
+      const gap = typeof a.gap === "string" ? a.gap : a.gap === true ? "cursor" : null;
+      statements.insertBatch.run(a.agentId, a.batch, a.session, a.now, a.records.length, a.dropped, gap);
+      if (gap) {
+        statements.insertGap.run(row.system, a.agentId, a.source, a.session, a.now, a.now, gap);
+      }
       for (const r of a.records) {
         statements.insertRecord.run(
           row.system, a.agentId, a.source, a.session, a.now, r.time, r.stream, r.severity, r.message, r.truncated ? 1 : 0, r.bytes,
@@ -317,12 +461,25 @@ const ops = {
   },
 
   retained(a) {
-    return statements.retained.all(a.system, a.now - a.maxAgeMs).map((row) => ({
+    const floor = a.now - a.maxAgeMs;
+    const drops = new Map(
+      statements.droppedOfSystem.all(a.system, floor).map((d) => [d.source, { dropped: Number(d.dropped), lastBatchAt: d.last_batch_at ?? null }]),
+    );
+    const gapsBySource = new Map();
+    for (const g of statements.gapsOfSystem.all(a.system, floor)) {
+      const list = gapsBySource.get(g.source) ?? [];
+      list.push({ session: g.session, from: g.from_at, to: g.to_at, reason: g.reason });
+      gapsBySource.set(g.source, list);
+    }
+    return statements.retained.all(a.system, floor).map((row) => ({
       source: row.source,
       name: row.name,
       entries: row.entries,
       oldest: row.oldest,
       newest: row.newest,
+      dropped: drops.get(row.source)?.dropped ?? 0,
+      lastBatchAt: drops.get(row.source)?.lastBatchAt ?? row.newest,
+      gaps: gapsBySource.get(row.source) ?? [],
     }));
   },
 
@@ -332,7 +489,8 @@ const ops = {
     return transaction(() => {
       const records = Number(statements.expireRecords.run(cutoff, a.limit).changes);
       const batches = Number(statements.expireBatches.run(cutoff, a.limit).changes);
-      const sessions = Number(statements.expireSessions.run(cutoff).changes);
+      const sessions = Number(statements.expireSessions.run(cutoff, cutoff).changes);
+      statements.expireGaps.run(cutoff);
       return { records, batches, sessions, more: records === a.limit || batches === a.limit };
     });
   },
@@ -342,6 +500,7 @@ const ops = {
       const records = Number(statements.deleteRecords.run(a.system).changes);
       statements.deleteBatches.run(a.system);
       statements.deleteSessions.run(a.system);
+      statements.deleteGaps.run(a.system);
       return { records };
     });
   },

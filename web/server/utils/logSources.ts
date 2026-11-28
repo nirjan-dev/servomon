@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { AgentPrincipal } from "./auth";
 import { getAgent, listAgents } from "./agentStore";
-import { type AppliedState, type CaptureMode, logStore } from "./logStore";
+import { type AppliedState, type CaptureMode, type CoverageGap, logStore, type SessionEndReason } from "./logStore";
 
 // Log source catalog: the sources each host's local policy lets Servomon
 // list. Agents replace their system's inventory on every sync; the catalog
@@ -24,7 +24,7 @@ export type SourceAccess = "list" | "timed" | "capture";
 
 /** Debug durations (minutes) each host grant allows; the server rejects anything else. */
 export const DEBUG_MINUTES: Record<SourceAccess, number[]> = { list: [], timed: [15, 60], capture: [15, 60, 240] };
-
+export const ALLOW_ALWAYS: Record<SourceAccess, boolean> = { list: false, timed: false, capture: true };
 const sourceSchema = z
   .object({
     id: z.string().regex(DOCKER_SOURCE_ID),
@@ -35,6 +35,7 @@ const sourceSchema = z
     access: z.enum(["list", "timed", "capture"]),
     // Identifies one host grant: sharing again creates a new grant, which starts Off.
     grant: z.string().regex(GRANT_ID).optional(),
+    replacedBy: z.string().regex(DOCKER_SOURCE_ID).optional(),
   })
   .strict()
   .refine((source) => (source.access === "list") === (source.grant === undefined), "capture grants carry a grant ID");
@@ -77,13 +78,36 @@ export type SourceCapture = {
   session: string;
   mode: CaptureMode;
   startedAt: number;
-  until: number;
+  until: number | null;
   applied: AppliedState;
   reason: string | null;
 };
 
-export type CatalogSource = Omit<SyncedSource, "grant"> & { debugMinutes: number[]; capture: SourceCapture | null };
+export type LastCaptureSummary = {
+  session: string;
+  mode: CaptureMode;
+  startedAt: number;
+  until: number | null;
+  endedAt: number | null;
+  endReason: SessionEndReason | null;
+  replacedBy: string | null;
+};
 
+export type CatalogSource = Omit<SyncedSource, "grant"> & {
+  debugMinutes: number[];
+  allowAlways: boolean;
+  capture: SourceCapture | null;
+  stopPending: boolean;
+  lastCapture: LastCaptureSummary | null;
+  replacedBy: string | null;
+  replaces: string | null;
+  dropped: number;
+  lastBatchAt: number | null;
+  retainedEntries: number;
+  oldestRetainedAt: number | null;
+  newestRetainedAt: number | null;
+  gaps: CoverageGap[];
+};
 /** One system in the operator catalog; `syncedAt: null` means its agent has not synced log sources yet. */
 export type CatalogSystem = {
   system: string;
@@ -117,13 +141,31 @@ export async function currentSource(system: string, id: string): Promise<(Synced
 /** Every enrolled system with its current enrollment's inventory and captures, sorted by system name. */
 export async function listCatalog(): Promise<CatalogSystem[]> {
   const agents = await listAgents();
-  const sessions = await logStore.activeSessions(agents.map((a) => a.agentId));
-  const captureOf = new Map(sessions.map((s) => [`${s.agentId} ${s.source}`, s]));
+  const overlay = await logStore.catalogOverlay(agents.map((a) => ({ agentId: a.agentId, system: a.system })));
+  const captureOf = new Map(overlay.active.map((s) => [`${s.agentId} ${s.source}`, s]));
+  const latestOf = new Map(overlay.latest.map((s) => [`${s.agentId} ${s.source}`, s]));
+  const replacesOf = new Map<string, string>();
+  for (const s of overlay.latest) {
+    if (s.replacedBy) replacesOf.set(`${s.agentId} ${s.replacedBy}`, s.source);
+  }
+  const gapsOf = new Map<string, CoverageGap[]>();
+  for (const gap of overlay.gaps) {
+    const key = `${gap.system} ${gap.source}`;
+    const list = gapsOf.get(key) ?? [];
+    list.push({ session: gap.session, from: gap.from, to: gap.to, reason: gap.reason });
+    gapsOf.set(key, list);
+  }
+  const statsOf = new Map(overlay.stats.map((s) => [`${s.system} ${s.source}`, s]));
+  const retainedOf = new Map(overlay.retained.map((r) => [`${r.system} ${r.source}`, r]));
+
   const systems = await Promise.all(
     agents.map(async (agent): Promise<CatalogSystem> => {
       const stored = await storage().getItem(agent.system);
       if (!stored || stored.agentId !== agent.agentId) {
         return { system: agent.system, syncedAt: null, coverage: null, sources: [] };
+      }
+      for (const s of stored.sources) {
+        if (s.replacedBy) replacesOf.set(`${agent.agentId} ${s.replacedBy}`, s.id);
       }
       return {
         system: agent.system,
@@ -131,11 +173,29 @@ export async function listCatalog(): Promise<CatalogSystem[]> {
         coverage: stored.coverage,
         sources: stored.sources
           .toSorted((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
-          .map(({ grant: _grant, ...source }) => {
+          .map(({ grant: _grant, replacedBy: syncedReplacedBy, ...source }) => {
             const session = captureOf.get(`${agent.agentId} ${source.id}`);
+            const latest = latestOf.get(`${agent.agentId} ${source.id}`);
+            const stats = statsOf.get(`${agent.system} ${source.id}`);
+            const retained = retainedOf.get(`${agent.system} ${source.id}`);
+            const stopPending = !session && Boolean(latest && latest.endedAt !== null && !latest.stopConfirmed);
+            const lastCapture: LastCaptureSummary | null = !session && latest && latest.endedAt !== null
+              ? {
+                  session: latest.session,
+                  mode: latest.mode,
+                  startedAt: latest.startedAt,
+                  until: latest.until,
+                  endedAt: latest.endedAt,
+                  endReason: latest.endReason,
+                  replacedBy: latest.replacedBy ?? syncedReplacedBy ?? null,
+                }
+              : null;
+            const replacedBy = (lastCapture?.endReason === "replaced" ? lastCapture.replacedBy : null) ?? syncedReplacedBy ?? null;
+            const replaces = replacesOf.get(`${agent.agentId} ${source.id}`) ?? null;
             return {
               ...source,
               debugMinutes: DEBUG_MINUTES[source.access],
+              allowAlways: ALLOW_ALWAYS[source.access],
               capture: session
                 ? {
                     session: session.session,
@@ -146,6 +206,16 @@ export async function listCatalog(): Promise<CatalogSystem[]> {
                     reason: session.reason,
                   }
                 : null,
+              stopPending,
+              lastCapture,
+              replacedBy,
+              replaces,
+              dropped: stats?.dropped ?? 0,
+              lastBatchAt: stats?.lastBatchAt ?? retained?.newest ?? null,
+              retainedEntries: retained?.entries ?? 0,
+              oldestRetainedAt: retained?.oldest ?? null,
+              newestRetainedAt: retained?.newest ?? null,
+              gaps: gapsOf.get(`${agent.system} ${source.id}`) ?? [],
             };
           }),
       };

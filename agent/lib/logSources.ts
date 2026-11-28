@@ -268,6 +268,7 @@ export type InventoryPayload = {
     state: SourceState;
     access: Exclude<Exposure, "hidden">;
     grant?: string;
+    replacedBy?: string;
   }[];
   /** What the agent is doing for each capture session it knows (see logCapture.ts). */
   captures: CaptureReport[];
@@ -279,6 +280,9 @@ export function inventoryPayload(policy: Policy, scan: Scan, captures: CaptureRe
   for (const [id, entry] of Object.entries(policy.sources)) {
     if (entry.exposure === "hidden") continue;
     const found = current.get(id);
+    const replacedBy = !found && scan.docker.status === "ok"
+      ? scan.sources.find((s) => s.id !== id && s.kind === entry.kind && s.name === entry.name)?.id
+      : undefined;
     sources.push({
       id,
       kind: entry.kind,
@@ -286,6 +290,7 @@ export function inventoryPayload(policy: Policy, scan: Scan, captures: CaptureRe
       state: found?.state ?? (scan.docker.status === "ok" ? "missing" : "unknown"),
       access: entry.exposure,
       ...(entry.grant ? { grant: entry.grant } : {}),
+      ...(replacedBy ? { replacedBy } : {}),
     });
   }
   return {

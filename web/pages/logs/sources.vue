@@ -5,6 +5,8 @@ import type { TableColumn } from "@nuxt/ui";
 import { ageLabel, useNow } from "~/composables/useFreshness";
 import {
   ACCESS_LABEL,
+  type CaptureSelection,
+  containerIdOf,
   KIND_LABEL,
   type LogCatalogSystem,
   type LogSource,
@@ -32,7 +34,7 @@ const systemFilter = computed({
 const search = ref("");
 const kindFilter = ref<LogSourceKind | typeof ALL>(ALL);
 const accessFilter = ref<LogSourceAccess | typeof ALL>(ALL);
-
+const replacementNotice = ref<{ system: string; oldName: string; oldId: string; replacementId: string; listed: boolean } | null>(null);
 const systemItems = computed(() => [
   { label: "All systems", value: ALL },
   ...systems.value.map((s) => ({ label: s.system, value: s.system })),
@@ -56,7 +58,7 @@ const shown = computed(() =>
 );
 
 const UNAVAILABLE_REASON: Record<string, string> = {
-  denied: "The agent can't read this host's Docker socket.",
+  denied: "Permission lost: the agent can't read this host's Docker socket.",
   missing: "No Docker engine was found on this host.",
   error: "The Docker engine didn't answer the agent.",
 };
@@ -66,10 +68,37 @@ function dockerUnavailable(coverage: SourceCoverage | null): string | null {
   return docker?.status === "unavailable" ? UNAVAILABLE_REASON[docker.reason] ?? UNAVAILABLE_REASON.error! : null;
 }
 
-function syncLabel(system: LogCatalogSystem): string {
-  return system.syncedAt == null ? "No inventory yet" : `Synced ${ageLabel(Math.max(0, now.value - system.syncedAt))}`;
+const LEASE_MS = 60_000;
+function isHostOffline(system: LogCatalogSystem): boolean {
+  return system.syncedAt != null && now.value - system.syncedAt > LEASE_MS;
 }
 
+function hasRetainedHistory(system: LogCatalogSystem): boolean {
+  return system.sources.some((s) => s.retainedEntries > 0);
+}
+
+function syncLabel(system: LogCatalogSystem): string {
+  if (system.syncedAt == null) return "No inventory yet";
+  const age = ageLabel(Math.max(0, now.value - system.syncedAt));
+  if (isHostOffline(system)) {
+    return hasRetainedHistory(system) ? `Agent offline · last synced ${age} · retained history available` : `Agent offline · last synced ${age}`;
+  }
+  return `Last synced ${age}`;
+}
+
+function reviewReplacement(entry: LogCatalogSystem, source: LogSource, replacementId: string) {
+  const listed = entry.sources.some((s) => s.id === replacementId);
+  replacementNotice.value = {
+    system: entry.system,
+    oldName: source.name,
+    oldId: source.id,
+    replacementId,
+    listed,
+  };
+  if (listed) {
+    search.value = source.name;
+  }
+}
 const STATE_COLOR: Record<string, "success" | "warning" | "info" | "neutral" | "error"> = {
   running: "success",
   paused: "warning",
@@ -78,7 +107,7 @@ const STATE_COLOR: Record<string, "success" | "warning" | "info" | "neutral" | "
 };
 
 // Columns close over the system so each row's capture control targets it.
-const columnsFor = (system: string): TableColumn<LogSource>[] => [
+const columnsFor = (entry: LogCatalogSystem): TableColumn<LogSource>[] => [
   {
     accessorKey: "name",
     header: "Source",
@@ -108,13 +137,15 @@ const columnsFor = (system: string): TableColumn<LogSource>[] => [
   },
   {
     id: "collection",
-    header: "Collection",
+    header: "Requested / applied",
     cell: ({ row }) =>
       h(LogCaptureControl, {
-        system,
+        system: entry.system,
         source: row.original,
+        syncedAt: entry.syncedAt,
         compact: true,
-        onChange: (minutes: number | null) => setCapture(system, row.original, minutes),
+        onChange: (selection: CaptureSelection) => setCapture(entry.system, row.original, selection),
+        onReviewReplacement: (targetId: string) => reviewReplacement(entry, row.original, targetId),
       }),
   },
   {
@@ -122,7 +153,7 @@ const columnsFor = (system: string): TableColumn<LogSource>[] => [
     header: "ID",
     // Short container ID for reading; the full source ID is the identity.
     cell: ({ row }) =>
-      h("span", { class: "font-mono text-xs text-muted", title: row.original.id }, row.original.id.split("/").pop()!.slice(0, 12)),
+      h("span", { class: "font-mono text-xs text-muted", title: row.original.id }, containerIdOf(row.original.id).slice(0, 12)),
     meta: { class: { th: "hidden md:table-cell", td: "hidden md:table-cell" } },
   },
   {
@@ -135,7 +166,7 @@ const columnsFor = (system: string): TableColumn<LogSource>[] => [
         color: "neutral",
         variant: "ghost",
         size: "sm",
-        to: { path: "/logs/browse", query: { system, source: row.original.id } },
+        to: { path: "/logs/browse", query: { system: entry.system, source: row.original.id } },
         "aria-label": `Browse logs of ${row.original.name}`,
       }),
   },
@@ -164,6 +195,19 @@ const columnsFor = (system: string): TableColumn<LogSource>[] => [
       icon="i-lucide-circle-alert"
       title="Couldn't load log sources"
       description="Retrying automatically."
+    />
+    <UAlert
+      v-if="replacementNotice"
+      color="warning"
+      variant="subtle"
+      icon="i-lucide-refresh-cw"
+      :title="`Replacement container for ${replacementNotice.oldName} on ${replacementNotice.system} starts Off`"
+      :description="
+        replacementNotice.listed
+          ? `Container ${containerIdOf(replacementNotice.oldId).slice(0, 12)} was replaced by ${containerIdOf(replacementNotice.replacementId).slice(0, 12)}. Old history stays scoped to the previous ID, and the replacement starts Off without inheriting capture.`
+          : `Container ${containerIdOf(replacementNotice.oldId).slice(0, 12)} was replaced by ${containerIdOf(replacementNotice.replacementId).slice(0, 12)}. The replacement did not inherit a host grant; share it on the host with: servomon-agent logs share ${replacementNotice.replacementId} --allow-capture`
+      "
+      :actions="[{ label: 'Dismiss', color: 'neutral', variant: 'outline', onClick: () => (replacementNotice = null) }]"
     />
 
     <USkeleton v-if="!loaded" class="h-48 w-full" />
@@ -200,6 +244,15 @@ const columnsFor = (system: string): TableColumn<LogSource>[] => [
               :description="`${dockerUnavailable(entry.coverage)}${entry.sources.length ? ' Container states below may be out of date.' : ''}`"
             />
           </div>
+          <div v-if="isHostOffline(entry) && hasRetainedHistory(entry)" class="px-4 pt-3">
+            <UAlert
+              color="warning"
+              variant="subtle"
+              icon="i-lucide-wifi-off"
+              title="Agent offline · retained history available"
+              :description="`${syncLabel(entry)}. You can still browse retained entries while the host is unreachable.`"
+            />
+          </div>
 
           <p v-if="entry.syncedAt == null" class="p-4 text-sm text-muted">
             This agent hasn't reported log sources. Upgrade it, then choose sources on the host with
@@ -215,7 +268,7 @@ const columnsFor = (system: string): TableColumn<LogSource>[] => [
           <UTable
             v-else-if="entry.visible.length"
             :data="entry.visible"
-            :columns="columnsFor(entry.system)"
+            :columns="columnsFor(entry)"
             :get-row-id="(row: LogSource) => row.id"
             :ui="{
               th: 'px-2.5 py-2.5 text-xs font-medium text-muted sm:px-4',

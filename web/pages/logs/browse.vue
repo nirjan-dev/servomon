@@ -2,6 +2,7 @@
 import { h, resolveComponent } from "vue";
 import type { TableColumn } from "@nuxt/ui";
 import LogCaptureControl from "~/components/LogCaptureControl.vue";
+import { ageLabel, useNow } from "~/composables/useFreshness";
 import {
   type LogEntry,
   type LogSeverity,
@@ -10,7 +11,7 @@ import {
   SEVERITY_LABEL,
   useLogEntries,
 } from "~/composables/useLogEntries";
-import { containerIdOf, useLogSources } from "~/composables/useLogSources";
+import { containerIdOf, type LogCoverageGap, useLogSources } from "~/composables/useLogSources";
 import { PAGE_CONTENT } from "~/utils/layout";
 
 // Browse: captured entries for one system, newest first. System, source and
@@ -20,6 +21,8 @@ const route = useRoute();
 const router = useRouter();
 const { systems, loaded: catalogLoaded, setCapture } = useLogSources();
 const { entries, older, partial, loading, failed, following, load, loadOlder, setFollowing, context } = useLogEntries();
+const now = useNow();
+const LEASE_MS = 60_000;
 
 const UButton = resolveComponent("UButton");
 const UBadge = resolveComponent("UBadge");
@@ -71,20 +74,30 @@ const catalogEntry = computed(() => systems.value.find((s) => s.system === syste
 const selectedSource = computed(() => catalogEntry.value?.sources.find((s) => s.id === sourceFilter.value));
 
 // Sources with retained entries, including ones no longer listed by the host.
-const retained = ref<{ source: string; name: string | null }[]>([]);
-watch(
-  system,
-  async (name) => {
+type RetainedSummary = {
+  source: string;
+  name: string | null;
+  entries: number;
+  oldest: number;
+  newest: number;
+  dropped: number;
+  lastBatchAt: number | null;
+  gaps: LogCoverageGap[];
+};
+const retained = ref<RetainedSummary[]>([]);
+async function refreshRetained(name: string) {
+  if (!name) {
     retained.value = [];
-    if (!name) return;
-    try {
-      retained.value = (await $fetch<{ sources: { source: string; name: string | null }[] }>("/api/logs/retained", { query: { system: name } })).sources;
-    } catch (error) {
-      console.log({ error });
-    }
-  },
-  { immediate: true },
-);
+    return;
+  }
+  try {
+    retained.value = (await $fetch<{ sources: RetainedSummary[] }>("/api/logs/retained", { query: { system: name } })).sources;
+  } catch (error) {
+    console.log({ error });
+  }
+}
+watch(system, (name) => void refreshRetained(name), { immediate: true });
+watch(systems, () => void refreshRetained(system.value));
 
 const systemItems = computed(() => systems.value.map((s) => ({ label: s.system, value: s.system })));
 const sourceItems = computed(() => {
@@ -227,12 +240,124 @@ const tableUi = {
   thead: "bg-muted/60",
 };
 
-const emptyText = computed(() => {
-  if (narrowed.value) return `No entries match the filters in the ${range.value.label.toLowerCase()}.`;
-  if (selectedSource.value && !selectedSource.value.capture) {
-    return `No entries in the ${range.value.label.toLowerCase()}. Collection is off for ${selectedSource.value.name}.`;
+const hostOffline = computed(() => {
+  const syncedAt = catalogEntry.value?.syncedAt;
+  return syncedAt != null && now.value - syncedAt > LEASE_MS;
+});
+
+const selectedRetained = computed(() =>
+  sourceFilter.value === ALL ? null : retained.value.find((r) => r.source === sourceFilter.value) ?? null,
+);
+
+const scopeDropped = computed(() => {
+  if (selectedSource.value) return selectedSource.value.dropped;
+  if (selectedRetained.value) return selectedRetained.value.dropped;
+  const catalogDrops = (catalogEntry.value?.sources ?? []).reduce((sum, s) => sum + s.dropped, 0);
+  const retainedDrops = retained.value
+    .filter((r) => !(catalogEntry.value?.sources ?? []).some((s) => s.id === r.source))
+    .reduce((sum, r) => sum + r.dropped, 0);
+  return catalogDrops + retainedDrops;
+});
+
+const scopeGaps = computed<LogCoverageGap[]>(() => {
+  if (selectedSource.value) return selectedSource.value.gaps;
+  if (selectedRetained.value) return selectedRetained.value.gaps;
+  const all: LogCoverageGap[] = [];
+  for (const s of catalogEntry.value?.sources ?? []) all.push(...s.gaps);
+  for (const r of retained.value) {
+    if (!(catalogEntry.value?.sources ?? []).some((s) => s.id === r.source)) all.push(...r.gaps);
   }
-  return `No entries in the ${range.value.label.toLowerCase()}.`;
+  return all;
+});
+
+const scopeRetainedEntries = computed(() => {
+  if (selectedSource.value) return selectedSource.value.retainedEntries;
+  if (selectedRetained.value) return selectedRetained.value.entries;
+  return retained.value.reduce((sum, r) => sum + r.entries, 0);
+});
+
+const permissionLost = computed(() => {
+  if (catalogEntry.value?.coverage?.docker.status === "unavailable" && catalogEntry.value.coverage.docker.reason === "denied") {
+    return "Permission lost: the agent can't read this host's Docker socket.";
+  }
+  if (selectedSource.value?.capture?.applied === "failed" && selectedSource.value.capture.reason === "denied") {
+    return "Permission lost: the agent can't read this host's Docker socket.";
+  }
+  if (selectedSource.value?.lastCapture?.endReason === "revoked") {
+    return `Permission lost: the host grant for ${selectedSource.value.name} was revoked or narrowed.`;
+  }
+  if (sourceFilter.value !== ALL && !selectedSource.value && selectedRetained.value) {
+    return "Permission lost: this source is no longer shared by the host; showing retained history only.";
+  }
+  return null;
+});
+
+const captureExpired = computed(() => {
+  const s = selectedSource.value;
+  if (!s) return null;
+  if (s.capture && s.capture.until !== null && s.capture.until <= now.value) {
+    return `Debug capture expired at ${timeFormat.format(s.capture.until)}.`;
+  }
+  if (!s.capture && s.lastCapture?.endReason === "expired") {
+    const at = s.lastCapture.endedAt ?? s.lastCapture.until;
+    return at ? `Debug capture expired at ${timeFormat.format(at)}.` : "Debug capture expired.";
+  }
+  return null;
+});
+
+const replacementReviewId = ref<string | null>(null);
+function reviewReplacement(targetId: string) {
+  if (catalogEntry.value?.sources.some((s) => s.id === targetId)) {
+    sourceFilter.value = targetId;
+    replacementReviewId.value = null;
+  } else {
+    replacementReviewId.value = targetId;
+  }
+}
+
+function gapText(gap: LogCoverageGap): string {
+  if (gap.reason === "cursor") {
+    return `Unverifiable cursor continuity at ${timeFormat.format(gap.from)} (bounded catch-up).`;
+  }
+  return `Missed interval ${timeFormat.format(gap.from)}–${timeFormat.format(gap.to)} while the host lease was expired (no backfill).`;
+}
+
+const lastCheckedText = computed(() => {
+  const syncedAt = catalogEntry.value?.syncedAt;
+  return syncedAt == null ? "" : ` Host last checked ${ageLabel(Math.max(0, now.value - syncedAt))}.`;
+});
+
+const activelyCollecting = computed(() => {
+  if (hostOffline.value) return false;
+  if (selectedSource.value) {
+    const c = selectedSource.value.capture;
+    return Boolean(c && (c.until === null || c.until > now.value) && (c.applied === "reading" || c.applied === "waiting"));
+  }
+  return (catalogEntry.value?.sources ?? []).some((s) => {
+    const c = s.capture;
+    return Boolean(c && (c.until === null || c.until > now.value) && (c.applied === "reading" || c.applied === "waiting"));
+  });
+});
+
+const emptyText = computed(() => {
+  const windowLabel = range.value.label.toLowerCase();
+  if (narrowed.value) return `No matches for the active filters in the ${windowLabel}.${lastCheckedText.value}`;
+  if (selectedSource.value && (selectedSource.value.lastCapture?.endReason === "replaced" || selectedSource.value.replacedBy)) {
+    return `Capture stopped: container replaced · Review replacement. No entries for this container in the ${windowLabel}.`;
+  }
+  if (hostOffline.value && scopeRetainedEntries.value > 0) {
+    return `Agent offline (${ageLabel(Math.max(0, now.value - (catalogEntry.value?.syncedAt ?? now.value)))}) · retained history is available outside the ${windowLabel}.`;
+  }
+  if (permissionLost.value) return `${permissionLost.value} No entries in the ${windowLabel}.`;
+  if (captureExpired.value) return `${captureExpired.value} No retained entries in the ${windowLabel}.`;
+  if (activelyCollecting.value) {
+    const target = selectedSource.value ? ` from ${selectedSource.value.name}` : "";
+    return `Quiet: no log output${target} in the ${windowLabel}.${lastCheckedText.value}`;
+  }
+  if (selectedSource.value && !selectedSource.value.capture) {
+    return `No entries in the ${windowLabel}. Collection is off for ${selectedSource.value.name}.${lastCheckedText.value}`;
+  }
+  return `No entries in the ${windowLabel}.${lastCheckedText.value}`;
 });
 </script>
 
@@ -290,12 +415,16 @@ const emptyText = computed(() => {
               v-if="selectedSource"
               :system="system"
               :source="selectedSource"
-              @change="(minutes) => setCapture(system, selectedSource!, minutes)"
+              :synced-at="catalogEntry?.syncedAt ?? null"
+              @change="(selection) => setCapture(system, selectedSource!, selection)"
+              @review-replacement="reviewReplacement"
             />
             <span v-else-if="sourceFilter === ALL" class="text-sm text-muted">
-              Pick a source to start or stop a debug capture.
+              Pick a source to start or stop a capture.{{ lastCheckedText }}
             </span>
-            <span v-else class="text-sm text-muted">Not listed by the host: showing retained history only.</span>
+            <span v-else class="text-sm text-warning">
+              Permission lost: not listed by the host · showing retained history only.
+            </span>
           </div>
           <div class="flex items-center gap-2">
             <span class="text-sm text-muted" aria-live="polite">Live view: {{ following ? "following" : "paused" }}</span>
@@ -312,6 +441,70 @@ const emptyText = computed(() => {
         </div>
       </AppPanel>
 
+      <UAlert
+        v-if="selectedSource && (selectedSource.lastCapture?.endReason === 'replaced' || selectedSource.replacedBy)"
+        color="warning"
+        variant="subtle"
+        icon="i-lucide-refresh-cw"
+        title="Capture stopped: container replaced · Review replacement"
+        :description="
+          replacementReviewId
+            ? `Container ${containerIdOf(selectedSource.id).slice(0, 12)} was replaced by ${containerIdOf(replacementReviewId).slice(0, 12)}, which starts Off with no inherited grant. Share it on the host with: servomon-agent logs share ${replacementReviewId} --allow-capture`
+            : `Always capture stopped because ${selectedSource.name} was recreated with a new container ID. History below is scoped to the old container; the replacement starts Off.`
+        "
+        :actions="
+          selectedSource.replacedBy
+            ? [{ label: 'Review replacement', color: 'warning', variant: 'outline', onClick: () => reviewReplacement(selectedSource!.replacedBy!) }]
+            : []
+        "
+      />
+
+      <UAlert
+        v-if="hostOffline && (entries.length > 0 || scopeRetainedEntries > 0)"
+        color="warning"
+        variant="subtle"
+        icon="i-lucide-wifi-off"
+        :title="`Agent offline since ${timeFormat.format(catalogEntry!.syncedAt!)} · showing retained history`"
+        description="The host has not renewed its log sync lease in over 60 seconds. Disconnected readers stop within 60 seconds of their last renewal."
+      />
+
+      <UAlert
+        v-if="permissionLost"
+        color="warning"
+        variant="subtle"
+        icon="i-lucide-shield-alert"
+        title="Permission lost"
+        :description="`${permissionLost} Retained entries remain readable until they expire.`"
+      />
+
+      <UAlert
+        v-if="captureExpired && !selectedSource?.capture"
+        color="neutral"
+        variant="subtle"
+        icon="i-lucide-clock"
+        title="Capture session expired"
+        :description="`${captureExpired} Start a new session to collect fresh output.`"
+      />
+
+      <UAlert
+        v-if="scopeGaps.length > 0 || scopeDropped > 0"
+        color="warning"
+        variant="subtle"
+        icon="i-lucide-triangle-alert"
+        :title="
+          scopeGaps.length > 0 && scopeDropped > 0
+            ? `Coverage gap and ${scopeDropped} dropped record${scopeDropped === 1 ? '' : 's'}`
+            : scopeGaps.length > 0
+              ? `Coverage gap (${scopeGaps.length})`
+              : `${scopeDropped} record${scopeDropped === 1 ? '' : 's'} dropped`
+        "
+        :description="
+          [
+            ...scopeGaps.slice(0, 3).map(gapText),
+            ...(scopeDropped > 0 ? [`${scopeDropped} record${scopeDropped === 1 ? ' was' : 's were'} dropped when the host queue was full.`] : []),
+          ].join(' ')
+        "
+      />
       <UAlert
         v-if="failed"
         color="error"

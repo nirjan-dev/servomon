@@ -29,14 +29,24 @@ export default defineEventHandler(async (event) => {
   const syncedAt = await saveInventory(agent, parsed.data);
   if (syncedAt === null) throw createError({ statusCode: 401, statusMessage: "Authentication required" });
   const sessions = await logStore.syncSessions({
+    now: syncedAt,
     agentId: agent.agentId,
+    sources: parsed.data.sources.map((s) => ({ id: s.id, name: s.name, state: s.state, access: s.access, replacedBy: s.replacedBy })),
     grants: parsed.data.sources.flatMap((s) => (s.grant ? [[s.id, s.grant] as [string, string]] : [])),
     captures: parsed.data.captures,
-  });
+  } as Parameters<typeof logStore.syncSessions>[0] & { now: number });
   setHeader(event, "Cache-Control", "no-store");
   return {
     syncedAt,
     revision: parsed.data.revision,
-    sessions: sessions.map((s) => ({ source: s.source, session: s.session, grant: s.grant, startedAt: s.startedAt, until: s.until })),
+    sessions: sessions.map((s) => ({
+      source: s.source,
+      session: s.session,
+      grant: s.grant,
+      mode: s.mode,
+      startedAt: s.startedAt,
+      until: s.until,
+      leaseUntil: s.leaseUntil,
+    })),
   };
 });

@@ -31,6 +31,8 @@ const batchSchema = z
     source: z.string().regex(DOCKER_SOURCE_ID),
     /** Records the agent had to drop before this batch (queue full). */
     dropped: z.number().int().nonnegative().max(1e9),
+    /** Known or unverifiable gap before this batch (expired lease, rotated/expired cursor). */
+    gap: z.union([z.boolean(), z.enum(["cursor", "lease", "reset"])]).optional(),
     records: z.array(recordSchema).min(1).max(1000),
   })
   .strict();

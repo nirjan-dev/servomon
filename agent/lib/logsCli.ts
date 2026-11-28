@@ -39,7 +39,7 @@ const USAGE = [
   "  manage                                pick sources to list, permit capture or hide, review, then apply",
   "  share <source-id>... --list-only      let Servomon list these sources (names only, no log contents)",
   "  share <source-id>... --timed-only     also let operators capture output in Debug sessions of up to 1 hour",
-  "  share <source-id>... --allow-capture  also let operators capture output in Debug sessions of up to 4 hours",
+  "  share <source-id>... --allow-capture  also let operators capture output in Debug sessions of up to 4 hours or Always",
   "  remove <source-id>...                 hide these sources from Servomon again and stop any capture",
   "  status                                show what this host exposes and the last dashboard sync",
 ].join("\n");
@@ -163,7 +163,7 @@ function printPreview(ctx: Context, policy: Policy, changes: ExposureChange[]): 
     console.log("Timed only also lets operators capture the source's output in Debug sessions of at most 1 hour each.");
   }
   if (changes.some((c) => c.to === "capture")) {
-    console.log("Allow capture also lets operators capture the source's output in Debug sessions of up to 4 hours.");
+    console.log("Allow capture also lets operators capture the source's output in Debug sessions of up to 4 hours or Always.");
   }
   if (changes.some((c) => c.to === "timed" || c.to === "capture")) {
     console.log(

@@ -80,13 +80,17 @@ test("the host grant decides which Debug durations are offered and accepted; new
   assert.deepEqual(listed.debugMinutes, []);
   assert.deepEqual(timed.debugMinutes, [15, 60]);
   assert.deepEqual(capture.debugMinutes, [15, 60, 240]);
+  assert.equal(listed.allowAlways, false);
+  assert.equal(timed.allowAlways, false);
+  assert.equal(capture.allowAlways, true);
   for (const s of [listed, timed, capture]) assert.equal(s.capture, null, `${s.name} starts Off`);
 
   const rejected = [
     ["a list-only source", { source: sourceId("a"), mode: "debug", minutes: 15 }, 403],
     ["4 h under a timed-only grant", { source: sourceId("b"), mode: "debug", minutes: 240 }, 403],
     ["a duration that is not offered", { source: sourceId("c"), mode: "debug", minutes: 30 }, 400],
-    ["Always", { source: sourceId("c"), mode: "always" }, 400],
+    ["Always under a list-only grant", { source: sourceId("a"), mode: "always" }, 403],
+    ["Always under a timed-only grant", { source: sourceId("b"), mode: "always" }, 403],
     ["an unknown source", { source: sourceId("f"), mode: "debug", minutes: 15 }, 404],
   ];
   for (const [label, body, status] of rejected) {
@@ -173,22 +177,136 @@ test("Stop now rejects the next upload at once; the session also ends at its dea
   const agent = await host("cap-stop", sources);
   const stopped = await startDebug(agent, sources, sourceId("a"));
   const timed = await startDebug(agent, sources, sourceId("b"), 15);
+  await sync(agent.token, inventory(sources, { captures: [{ session: stopped.session, state: "reading" }] }));
 
   const off = await setMode({ system: "cap-stop", source: sourceId("a"), mode: "off" });
   assert.equal(off.status, 200, JSON.stringify(off.body));
   const late = await upload(agent.token, { batch: batchId(), session: stopped.session, source: sourceId("a"), dropped: 0, records: [record("after stop")] });
   assert.equal(late.status, 409);
-  assert.equal((await catalogSource("cap-stop", sourceId("a"))).capture, null);
+  const afterStop = await catalogSource("cap-stop", sourceId("a"));
+  assert.equal(afterStop.capture, null);
+  assert.equal(afterStop.stopPending, true, "stop is pending on the host until the agent syncs without the stopped session");
+  await sync(agent.token, inventory(sources, { captures: [] }));
+  assert.equal((await catalogSource("cap-stop", sourceId("a"))).stopPending, false);
 
   const inTime = await upload(agent.token, { batch: batchId(), session: timed.session, source: sourceId("b"), dropped: 0, records: [record("in time")] });
   assert.equal(inTime.status, 200);
   await server.advanceClock(15 * MIN + 1000);
   const expired = await upload(agent.token, { batch: batchId(), session: timed.session, source: sourceId("b"), dropped: 0, records: [record("too late")] });
   assert.equal(expired.status, 409);
-  assert.equal((await catalogSource("cap-stop", sourceId("b"))).capture, null);
+  const expiredSource = await catalogSource("cap-stop", sourceId("b"));
+  assert.equal(expiredSource.capture, null);
+  assert.equal(expiredSource.lastCapture?.endReason, "expired");
   assert.deepEqual((await sync(agent.token, inventory(sources))).body.sessions, []);
   const messages = (await query({ system: "cap-stop", from: 0 })).body.entries.map((e) => e.message);
   assert.deepEqual(messages, ["in time"]);
+});
+
+test("Always mode runs under allow-capture grants, renews 60 s leases on sync, survives restarts and records disconnect gaps", async () => {
+  const sources = [source("a", "backup", "capture")];
+  const agent = await host("cap-always", sources);
+  const started = await setMode({ system: "cap-always", source: sourceId("a"), mode: "always" });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  assert.equal(started.body.capture.mode, "always");
+  assert.equal(started.body.capture.until, null);
+
+  const firstSync = await sync(agent.token, inventory(sources));
+  const [session] = firstSync.body.sessions;
+  assert.equal(session.mode, "always");
+  assert.equal(session.until, null);
+  assert.ok(session.leaseUntil > firstSync.body.syncedAt && session.leaseUntil - firstSync.body.syncedAt <= 60_000, `lease=${session.leaseUntil - firstSync.body.syncedAt}`);
+
+  await sync(agent.token, inventory(sources, { captures: [{ session: session.session, state: "reading" }] }));
+  const beforeGap = await upload(agent.token, {
+    batch: batchId(),
+    session: session.session,
+    source: sourceId("a"),
+    dropped: 3,
+    records: [record("backup started")],
+  });
+  assert.equal(beforeGap.status, 200);
+
+  // Server restart: Always persists.
+  await server.stop({ keepData: true });
+  server = await startServer({ dataDir: server.dataDir });
+  base = server.base;
+  assert.equal((await catalogSource("cap-always", sourceId("a"))).capture.mode, "always");
+
+  // Agent goes offline past its 60 s lease: uploads are rejected until it syncs to renew its lease.
+  await server.advanceClock(65_000);
+  const whileLeaseExpired = await upload(agent.token, {
+    batch: batchId(),
+    session: session.session,
+    source: sourceId("a"),
+    dropped: 0,
+    records: [record("during expired lease")],
+  });
+  assert.equal(whileLeaseExpired.status, 409, "batches after lease expiry are rejected until the agent syncs");
+
+  // Reconnect: sync renews the Always lease and records the missed interval (no backfill across the disconnect).
+  const renewed = await sync(agent.token, inventory(sources, { captures: [{ session: session.session, state: "reading" }] }));
+  assert.equal(renewed.body.sessions.length, 1);
+  assert.equal(renewed.body.sessions[0].session, session.session);
+  assert.ok(renewed.body.sessions[0].leaseUntil > session.leaseUntil);
+
+  const afterReconnect = await upload(agent.token, {
+    batch: batchId(),
+    session: session.session,
+    source: sourceId("a"),
+    dropped: 0,
+    records: [record("backup resumed")],
+  });
+  assert.equal(afterReconnect.status, 200);
+
+  const shown = await catalogSource("cap-always", sourceId("a"));
+  assert.equal(shown.dropped, 3);
+  assert.equal(shown.gaps.length, 1, JSON.stringify(shown.gaps));
+  assert.ok(shown.gaps[0].to > shown.gaps[0].from);
+
+  const retained = await call(base, "/api/logs/retained?system=cap-always", { auth: BASIC });
+  const retSource = retained.body.sources.find((s) => s.source === sourceId("a"));
+  assert.equal(retSource.dropped, 3);
+  assert.equal(retSource.gaps.length, 1);
+});
+
+test("a replaced Always container stops capture, marks the replacement for review and starts the replacement Off", async () => {
+  const oldSource = source("a", "backup", "capture");
+  const agent = await host("cap-replaced", [oldSource]);
+  const started = await setMode({ system: "cap-replaced", source: sourceId("a"), mode: "always" });
+  assert.equal(started.status, 200);
+  const [session] = (await sync(agent.token, inventory([oldSource]))).body.sessions;
+  await upload(agent.token, {
+    batch: batchId(),
+    session: session.session,
+    source: sourceId("a"),
+    dropped: 0,
+    records: [record("from old container")],
+  });
+
+  // Container is recreated with the same name ("backup") and a new container ID; old container is missing.
+  const missingOld = source("a", "backup", "capture", { state: "missing" });
+  const replacement = source("d", "backup", "list");
+  const afterReplace = await sync(agent.token, inventory([missingOld, replacement], { revision: 2 }));
+  assert.deepEqual(afterReplace.body.sessions, [], "Always capture stops when its container is missing/replaced");
+
+  // Late batch for the old container is rejected.
+  const late = await upload(agent.token, {
+    batch: batchId(),
+    session: session.session,
+    source: sourceId("a"),
+    dropped: 0,
+    records: [record("stale old container")],
+  });
+  assert.equal(late.status, 409);
+
+  const oldCatalog = await catalogSource("cap-replaced", sourceId("a"));
+  const newCatalog = await catalogSource("cap-replaced", sourceId("d"));
+  assert.equal(oldCatalog.capture, null);
+  assert.equal(oldCatalog.lastCapture?.mode, "always");
+  assert.equal(oldCatalog.lastCapture?.endReason, "replaced");
+  assert.equal(oldCatalog.replacedBy, sourceId("d"));
+  assert.equal(newCatalog.capture, null, "replacement starts Off");
+  assert.equal(newCatalog.replaces, sourceId("a"));
 });
 
 test("a changed or withdrawn host grant ends the session, and a new grant starts Off", async () => {
