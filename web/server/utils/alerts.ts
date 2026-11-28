@@ -5,7 +5,7 @@ import { resolveVapidKeys } from "./vapidKeys";
 
 let subscriptionCleanup = Promise.resolve();
 
-export async function sendAlert(system: string, message: string) {
+export async function sendAlert(system: string, message: string, { criticalLogs = false } = {}) {
   try {
     const systemConfig = await getSystemConfig(system);
 
@@ -16,8 +16,8 @@ export async function sendAlert(system: string, message: string) {
 
     console.log("sending alert with message: ", message);
     const results = await Promise.allSettled([
-      sendDiscordAlert(message),
-      sendPushAlerts(message),
+      sendDiscordAlert(message, criticalLogs),
+      sendPushAlerts(message, criticalLogs),
     ]);
     for (const result of results) {
       if (result.status === "rejected") {
@@ -29,7 +29,7 @@ export async function sendAlert(system: string, message: string) {
   }
 }
 
-async function sendPushAlerts(content: string) {
+async function sendPushAlerts(content: string, criticalLogs: boolean) {
   const keys = await resolveVapidKeys();
   if (!keys) return;
   webpush.setVapidDetails(useRuntimeConfig().pushSubject, keys.publicKey, keys.privateKey);
@@ -47,7 +47,7 @@ async function sendPushAlerts(content: string) {
   const expiredEndpoints: string[] = [];
   await Promise.allSettled(subs.map(async (sub) => {
     try {
-      await webpush.sendNotification(sub, content);
+      await webpush.sendNotification(sub, content, criticalLogs ? { timeout: 5_000 } : undefined);
     } catch (error) {
       const status = error && typeof error === "object" && "statusCode" in error ? error.statusCode : undefined;
       if (status === 404 || status === 410) {
@@ -65,7 +65,7 @@ async function sendPushAlerts(content: string) {
   await cleanup;
 }
 
-async function sendDiscordAlert(content: string) {
+async function sendDiscordAlert(content: string, criticalLogs: boolean) {
   const {
     discordWebhookUrl,
     public: { enableDiscordAlerts },
@@ -83,11 +83,13 @@ async function sendDiscordAlert(content: string) {
 
   return $fetch(discordWebhookUrl, {
     method: "POST",
+    ...(criticalLogs ? { timeout: 5_000, retry: 0 } : {}),
     headers: {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
       content,
+      ...(criticalLogs ? { allowed_mentions: { parse: [] } } : {}),
     }),
   });
 }

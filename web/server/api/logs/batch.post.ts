@@ -1,8 +1,11 @@
 import { z } from "zod";
+import { ATTENTION_REASON } from "../../../shared/logAttention";
 import { getAgent } from "../../utils/agentStore";
+import { sendAlert } from "../../utils/alerts";
 import type { AgentPrincipal } from "../../utils/auth";
 import { SOURCE_ID } from "../../utils/logSources";
 import { LogStoreBusy, logStore } from "../../utils/logStore";
+import { getSystemConfig } from "../../utils/metricsStore";
 
 // Agent-only (middleware): one bounded batch of records captured for an
 // active session of this agent. The batch ID makes retries idempotent: a
@@ -35,6 +38,9 @@ const recordSchema = z
     message: z.string().refine((m) => Buffer.byteLength(m) <= MAX_MESSAGE_BYTES),
     truncated: z.boolean(),
     meta: metaSchema.optional(),
+    // Native reader position, never interpreted as application text or shown in Browse.
+    position: z.string().max(256).regex(PRINTABLE).optional(),
+    historical: z.boolean().optional(),
   })
   .strict();
 
@@ -49,7 +55,10 @@ const batchSchema = z
     gap: z.union([z.boolean(), z.enum(["cursor", "lease", "reset"])]).optional(),
     records: z.array(recordSchema).min(1).max(1000),
   })
-  .strict();
+  .strict()
+  .refine((batch) => !batch.source.startsWith("docker:") || batch.records.every(
+    (record) => !record.position || /^\d{1,25}:[1-9]\d{0,14}$/.test(record.position),
+  ));
 
 // Terminal control sequences (CSI/OSC) and other control characters except tab and newline.
 const ESCAPES = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
@@ -80,12 +89,20 @@ export default defineEventHandler(async (event) => {
   let result;
   try {
     const gap = parsed.data.gap === true ? "cursor" : parsed.data.gap || null;
-    result = await logStore.ingest({ ...parsed.data, gap, agentId: agent.agentId, records });
+    // Failure reading notification preferences must not interrupt collection.
+    const allowSystemAlerts = await getSystemConfig(agent.system).then((config) => config?.enableAlerts !== false, () => false);
+    result = await logStore.ingest({ ...parsed.data, gap, agentId: agent.agentId, allowSystemAlerts, records });
   } catch (error) {
     if (error instanceof LogStoreBusy) throw createError({ statusCode: 503, statusMessage: "Log store busy" });
     throw error;
   }
   if (result.status === "inactive") throw createError({ statusCode: 409, statusMessage: "Capture session is not active" });
+  if (result.notification) {
+    const { system, rule, count } = result.notification;
+    // Reservation committed with log evidence. Delivery is best effort, off
+    // the ACK path; retries never dispatch an already committed reservation.
+    event.waitUntil(sendAlert(system, `Critical logs on ${system}: ${ATTENTION_REASON[rule]} (${count} ${count === 1 ? "event" : "events"})`, { criticalLogs: true }));
+  }
   setHeader(event, "Cache-Control", "no-store");
   return { accepted: result.accepted, duplicate: result.status === "duplicate" };
 });

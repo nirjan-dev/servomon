@@ -1,12 +1,37 @@
 <script lang="ts" setup>
 import { freshnessOf, useNow, type FreshnessState } from "~/composables/useFreshness";
 import { useFleet } from "~/composables/useFleet";
+import type { AttentionSummary } from "~/shared/logAttention";
 import { FLEET_GRID, PAGE_CONTENT } from "~/utils/layout";
 
 const { entries, pending, loaded, setAlerts, deleteSystem } = useFleet();
 const now = useNow();
 
 const SETUP_GUIDE = "https://servomon.nirjan.dev/agent-install";
+
+const attention = ref<AttentionSummary | null>(null);
+let attentionPending = false;
+let attentionTimer: ReturnType<typeof setInterval>;
+async function refreshAttention() {
+  if (document.visibilityState === "hidden" || attentionPending) return;
+  attentionPending = true;
+  try {
+    attention.value = await $fetch<AttentionSummary>("/api/logs/attention/summary", { timeout: 5_000 });
+  } catch {
+    // Log triage may be unavailable without affecting fleet metrics.
+  } finally {
+    attentionPending = false;
+  }
+}
+onMounted(() => {
+  void refreshAttention();
+  attentionTimer = setInterval(refreshAttention, 10_000);
+  document.addEventListener("visibilitychange", refreshAttention);
+});
+onUnmounted(() => {
+  clearInterval(attentionTimer);
+  document.removeEventListener("visibilitychange", refreshAttention);
+});
 
 // Fleet summary from each agent's last report, like the sidebar.
 const summary = computed(() => {
@@ -53,6 +78,12 @@ const pendingTitle = computed(() =>
 
     <template #body>
       <div :class="PAGE_CONTENT">
+        <p v-if="attention?.groups" class="rounded-lg border border-default px-4 py-2 text-sm" aria-live="polite">
+          <NuxtLink to="/logs/attention" class="font-medium text-highlighted underline underline-offset-2">
+            {{ attention.groups }} critical log {{ attention.groups === 1 ? "group" : "groups" }}
+          </NuxtLink>
+          <span class="text-muted"> · {{ attention.systems }} {{ attention.systems === 1 ? "system" : "systems" }} need review</span>
+        </p>
         <UAlert
           v-if="pending.length"
           color="neutral"
