@@ -5,6 +5,8 @@ import { startMetricsPusher } from "./lib/metricsPusher.ts";
 import { configureLogging, log } from "../shared/lib/log.ts";
 import { containerCpuPercent, containerMemory } from "./lib/containerStats.ts";
 import { parseSelfCommand, runSelfCommand } from "./lib/selfManage.ts";
+import { agentDir, parseLogsCommand, runLogsCommand } from "./lib/logsCli.ts";
+import { startLogInventorySync } from "./lib/logInventorySync.ts";
 import "@std/dotenv/load";
 import type {
   Metrics,
@@ -22,6 +24,8 @@ import denoJSON from "./deno.json" with { type: "json" };
 const version = denoJSON.version;
 
 const PUSH_TIMEOUT_MS = 10_000;
+const LOG_SYNC_INTERVAL_MS = 60_000;
+const LOG_POLICY_CHECK_MS = 2_000;
 const TICKET_TIMEOUT_MS = 10_000;
 
 if (Deno.args.length === 1 && Deno.args[0] === "--version") {
@@ -41,9 +45,23 @@ if (selfCommand) {
     Deno.exit(1);
   }
 }
+// Local log-source management: needs no server URL, token or enrollment.
+const logsCommand = parseLogsCommand(Deno.args);
+if (logsCommand instanceof Error) {
+  console.error(logsCommand.message);
+  Deno.exit(1);
+}
+if (logsCommand) {
+  try {
+    Deno.exit(await runLogsCommand(logsCommand));
+  } catch (error) {
+    console.error(`servomon: ${error instanceof Error ? error.message : error}`);
+    Deno.exit(1);
+  }
+}
 const enrollOnly = Deno.args.length === 1 && Deno.args[0] === "enroll";
 if (Deno.args.length && !enrollOnly) {
-  console.error("Usage: servomon-agent [enroll | upgrade [--version vX.Y.Z | --check] | uninstall | --version]");
+  console.error("Usage: servomon-agent [enroll | logs <scan|manage|share|remove|status> | upgrade [--version vX.Y.Z | --check] | uninstall | --version]");
   Deno.exit(1);
 }
 const LOG_LEVEL = Deno.env.get("LOG_LEVEL");
@@ -346,6 +364,16 @@ if (SEND_REQUESTS) {
     intervalMs: requestIntervalMilliSeconds,
     timeoutMs: PUSH_TIMEOUT_MS,
     collect: getMetrics,
+  });
+  // Log source catalog: its own route and client, so it can never delay metrics.
+  startLogInventorySync({
+    url: `${SERVER_URL}/api/logs/sync`,
+    token: AGENT_TOKEN,
+    dir: agentDir(),
+    dockerSocket,
+    intervalMs: LOG_SYNC_INTERVAL_MS,
+    policyCheckMs: LOG_POLICY_CHECK_MS,
+    timeoutMs: PUSH_TIMEOUT_MS,
   });
 }
 
