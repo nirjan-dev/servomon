@@ -231,10 +231,56 @@ test("Confirmed purge fences old uploads and cursors, leaves sibling evidence, a
   assert.equal((await call(base, `/api/agents/${agent.agentId}`, { method: "DELETE", auth: BASIC })).status, 200);
   assert.equal((await agent.upload(replacement, [record("removed enrollment")])).status, 401);
   assert.equal((await query(base, agent.system)).body.entries.length, 2);
+  const later = await host(base, agent.system, [source("a", "backup")]);
+  const laterSession = await later.capture(id("a"), "always");
+  assert.equal((await later.upload(laterSession, [record("later enrollment")])).body.accepted, 1);
+  assert.equal((await query(base, agent.system)).body.entries.length, 3);
   assert.equal((await call(base, `/api/systems/${agent.system}`, { method: "DELETE", auth: BASIC })).status, 200);
   const next = await host(base, agent.system, [source("a", "backup")]);
   assert.deepEqual((await next.sync()).body.sessions, []);
   assert.deepEqual((await query(base, agent.system)).body.entries, []);
   assert.deepEqual(await groups(), []);
   assert.deepEqual((await preferences()).body, { notifications: false, formats: {} });
+});
+
+test("purge rotates an approved one-session run without consuming a new grant or extending it", async (t) => {
+  const server = await startServer();
+  t.after(() => server.stop());
+  const { base } = server;
+  const system = "storage-one-session";
+  const agent = await enrollAgent(base, system);
+  const auth = bearer(agent.token);
+  const source = id("f");
+  const post = (path, auth, json) => call(base, path, { method: "POST", auth, json });
+  const sync = (approval) => post("/api/logs/sync", auth, {
+    revision: 1, coverage: { docker: { status: "ok" } }, reviewDestination: base,
+    sources: [{ id: source, name: "proxy", state: "running", kind: "docker", access: "list", ...(approval && { approval }) }],
+  });
+  const upload = (session, message, batch = randomUUID()) =>
+    post("/api/logs/batch", auth, { session, source, batch, dropped: 0, records: [record(message)] });
+  assert.equal((await sync()).status, 200);
+  const created = await post("/api/logs/access-requests", BASIC, { system, source, agentId: agent.agentId, destination: base });
+  assert.equal(created.status, 201);
+  const { code } = created.body;
+  const details = await post("/api/logs/access-review", auth, { code });
+  assert.equal(details.status, 200);
+  const { request } = details.body;
+  const approved = await post("/api/logs/access-review", auth, { code, request, decision: "session" });
+  assert.equal(approved.status, 200);
+  const [first] = (await sync(request)).body.sessions;
+  assert.equal(first.session, request);
+  assert.equal(first.until, approved.body.until);
+  const batch = randomUUID();
+  assert.equal((await upload(first.session, "erase approved log", batch)).body.accepted, 1);
+  assert.equal((await purge(base, system, source, true)).status, 200);
+  assert.equal((await upload(first.session, "erase approved log", batch)).status, 409);
+  const [next] = (await sync(request)).body.sessions;
+  assert.notEqual(next.session, request);
+  assert.equal(next.runId, request);
+  assert.equal(next.runStartedAt, first.startedAt);
+  assert.equal(next.until, first.until);
+  assert.equal((await upload(next.session, "fresh approved log")).body.accepted, 1);
+  assert.deepEqual((await query(base, system)).body.entries.map((row) => row.message), ["fresh approved log"]);
+  assert.equal((await post("/api/logs/capture", BASIC, { system, source, mode: "off" })).status, 200);
+  assert.deepEqual((await sync(request)).body.sessions, []);
 });

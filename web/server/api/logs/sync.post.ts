@@ -30,7 +30,7 @@ export default defineEventHandler(async (event) => {
   await logStore.admission();
   const syncedAt = await saveInventory(agent, parsed.data);
   if (syncedAt === null) throw createError({ statusCode: 401, statusMessage: "Authentication required" });
-  const { sessions, revoked } = await logStore.syncSessions({
+  const { sessions, revoked, retired } = await logStore.syncSessions({
     now: syncedAt,
     agentId: agent.agentId,
     sources: parsed.data.sources,
@@ -38,6 +38,7 @@ export default defineEventHandler(async (event) => {
     grants: parsed.data.sources.flatMap((s) => (s.grant ? [[s.id, s.grant] as [string, string]] : [])),
     captures: parsed.data.captures,
   });
+  if (retired) throw createError({ statusCode: 401, statusMessage: "Authentication required" });
   await Promise.all(revoked.map((scope) => auditLogAccess("log-access-revoked", { ...scope, agentId: agent.agentId })));
   setHeader(event, "Cache-Control", "no-store");
   return {

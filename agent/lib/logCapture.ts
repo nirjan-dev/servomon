@@ -28,8 +28,6 @@ import { type CaptureReport, MAX_SESSION_MS, type Policy, type SourceKind } from
 export type CaptureSession = {
   source: string;
   session: string;
-  runId?: string;
-  runStartedAt?: number;
   grant: string;
   mode?: "debug" | "always";
   startedAt: number;
