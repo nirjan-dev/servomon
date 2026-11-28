@@ -2,6 +2,8 @@
 
 **Proposal, not shipped behavior.** Build a recent-history viewer for answering “what happened to this container or host?” Keep only a count of urgent groups on Overview. Collect selected sources even when nobody is looking: a live-only viewer cannot explain last night's failure once the host is offline. Servomon should not become the long-term archive or change how hosts rotate their own logs.
 
+**Implementation spec:** [Servomon issue #5](https://github.com/nirjan-dev/servomon/issues/5) is authoritative where it differs from these research notes. It adds timed-only host grants, separate debug storage allowances, explicit coverage-loss states, per-source history purge, and a 60-second bound on disconnected reads.
+
 ## Where this fits in Servomon
 
 - The [Linux agent](../agent/main.ts) already resolves a [local Docker socket](../agent/lib/dockerSocket.ts). Metrics carry a 12-character container ID; the [container table](../web/components/ContainerTable.vue) keys rows by **name**. Use the full engine ID in the log source catalog and resolve the metrics row against the current catalog, never against historical names. A replacement container can have the same name and different history.
