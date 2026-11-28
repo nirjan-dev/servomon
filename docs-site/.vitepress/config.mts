@@ -29,6 +29,7 @@ export default withMermaid(
           { text: "Docker & HTTPS", link: "/server-docker" },
           { text: "Fly.io & Render", link: "/server-hosted" },
           { text: "Install an agent", link: "/agent-install" },
+          { text: "Log sources", link: "/log-sources" },
           { text: "Configuration reference", link: "/configuration" },
           { text: "Notifications", link: "/notifications" },
           { text: "Troubleshooting", link: "/troubleshooting" },

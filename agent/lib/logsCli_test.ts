@@ -420,52 +420,63 @@ Deno.test("logs manage refuses to run without a terminal", async () => {
   });
 });
 
-type SyncRequest = { authorization: string | null; body: unknown };
+type SyncBody = { revision: number; coverage: unknown; sources: unknown[] };
+type SyncRequest = { authorization: string | null; body: SyncBody };
 
-Deno.test("the running agent syncs only listed sources' metadata to its own route, and follows local changes promptly", async () => {
-  await withHost(async (host) => {
-    assertEquals((await cli(host, ["share", sourceId(PROXY_ID), "--list-only"])).code, 0);
+type Daemon = {
+  waitForSync(match: (s: SyncRequest) => boolean): Promise<SyncRequest>;
+  stop(): Promise<void>;
+};
 
-    const syncs: SyncRequest[] = [];
-    const server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async (req) => {
-      const path = new URL(req.url).pathname;
-      if (path === "/api/logs/sync" && req.method === "POST") {
-        const body = await req.json();
-        syncs.push({ authorization: req.headers.get("authorization"), body });
-        return Response.json({ syncedAt: Date.now(), revision: body.revision });
+/**
+ * Runs the agent daemon against a fake Servomon server. `failSyncs` makes the
+ * first N inventory syncs fail with 503, like a server restart.
+ */
+function startDaemon(host: Host, { failSyncs = 0 } = {}): Daemon {
+  const syncs: SyncRequest[] = [];
+  let failuresLeft = failSyncs;
+  const server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async (req) => {
+    const path = new URL(req.url).pathname;
+    if (path === "/api/logs/sync" && req.method === "POST") {
+      const body: SyncBody = await req.json();
+      if (failuresLeft > 0) {
+        failuresLeft--;
+        return new Response(null, { status: 503 });
       }
-      await req.body?.cancel();
-      return new Response(null, { status: path === "/api/metrics" ? 200 : 503 });
-    });
-    const port = await new Promise<number>((resolve) => {
-      const probe = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-      resolve((probe.addr as Deno.NetAddr).port);
-      probe.close();
-    });
-    const env: Record<string, string> = {};
-    for (const key of INHERITED_ENV) {
-      const value = Deno.env.get(key);
-      if (value !== undefined) env[key] = value;
+      syncs.push({ authorization: req.headers.get("authorization"), body });
+      return Response.json({ syncedAt: Date.now(), revision: body.revision });
     }
-    const daemon = new Deno.Command(Deno.execPath(), {
-      args: ["run", "-A", "--unstable-unsafe-proto", ...(DENO_CONFIG ? ["--config", DENO_CONFIG] : []), MAIN],
-      cwd: host.dir,
-      env: {
-        ...env,
-        PATH: `${host.bin}:/usr/bin:/bin`,
-        DOCKER_SOCKET: host.socket,
-        SERVER_URL: `http://127.0.0.1:${server.addr.port}`,
-        AGENT_TOKEN: "agent-token-for-test",
-        NAME: "test-host",
-        PORT: String(port),
-        LOG_LEVEL: "error",
-      },
-      clearEnv: true,
-      stdin: "null",
-      stdout: "null",
-      stderr: "inherit",
-    }).spawn();
-    const waitForSync = async (match: (s: SyncRequest) => boolean) => {
+    await req.body?.cancel();
+    return new Response(null, { status: path === "/api/metrics" ? 200 : 503 });
+  });
+  const probe = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  const localPort = (probe.addr as Deno.NetAddr).port;
+  probe.close();
+  const env: Record<string, string> = {};
+  for (const key of INHERITED_ENV) {
+    const value = Deno.env.get(key);
+    if (value !== undefined) env[key] = value;
+  }
+  const daemon = new Deno.Command(Deno.execPath(), {
+    args: ["run", "-A", "--unstable-unsafe-proto", ...(DENO_CONFIG ? ["--config", DENO_CONFIG] : []), MAIN],
+    cwd: host.dir,
+    env: {
+      ...env,
+      PATH: `${host.bin}:/usr/bin:/bin`,
+      DOCKER_SOCKET: host.socket,
+      SERVER_URL: `http://127.0.0.1:${server.addr.port}`,
+      AGENT_TOKEN: "agent-token-for-test",
+      NAME: "test-host",
+      PORT: String(localPort),
+      LOG_LEVEL: "error",
+    },
+    clearEnv: true,
+    stdin: "null",
+    stdout: "null",
+    stderr: "null",
+  }).spawn();
+  return {
+    async waitForSync(match) {
       const deadline = Date.now() + 30_000;
       while (Date.now() < deadline) {
         const found = syncs.find(match);
@@ -473,9 +484,21 @@ Deno.test("the running agent syncs only listed sources' metadata to its own rout
         await new Promise((r) => setTimeout(r, 100));
       }
       throw new Error(`no matching sync; got ${JSON.stringify(syncs)}`);
-    };
+    },
+    async stop() {
+      daemon.kill("SIGTERM");
+      await daemon.status;
+      await server.shutdown();
+    },
+  };
+}
+
+Deno.test("the running agent syncs only listed sources' metadata to its own route, and follows local changes promptly", async () => {
+  await withHost(async (host) => {
+    assertEquals((await cli(host, ["share", sourceId(PROXY_ID), "--list-only"])).code, 0);
+    const daemon = startDaemon(host);
     try {
-      const first = await waitForSync(() => true);
+      const first = await daemon.waitForSync(() => true);
       assertEquals(first.authorization, "Bearer agent-token-for-test");
       assertEquals(first.body, {
         revision: 1,
@@ -493,13 +516,28 @@ Deno.test("the running agent syncs only listed sources' metadata to its own rout
       await Deno.chmod(host.socket, 0o000);
       const removedAt = Date.now();
       assertEquals((await cli(host, ["remove", sourceId(PROXY_ID)])).code, 0);
-      const second = await waitForSync((s) => (s.body as { revision: number }).revision === 2);
+      const second = await daemon.waitForSync((s) => s.body.revision === 2);
       assert(Date.now() - removedAt < 10_000, "a local change syncs within seconds");
       assertEquals(second.body, { revision: 2, coverage: { docker: { status: "unavailable", reason: "denied" } }, sources: [] });
     } finally {
-      daemon.kill("SIGTERM");
-      await daemon.status;
-      await server.shutdown();
+      await daemon.stop();
+    }
+  });
+});
+
+Deno.test("a removal made while the server was failing reaches it within seconds of recovery", async () => {
+  await withHost(async (host) => {
+    assertEquals((await cli(host, ["share", sourceId(PROXY_ID), "--list-only"])).code, 0);
+    const daemon = startDaemon(host, { failSyncs: 1 });
+    try {
+      assertEquals((await cli(host, ["remove", sourceId(PROXY_ID)])).code, 0);
+      const startedAt = Date.now();
+      const synced = await daemon.waitForSync(() => true);
+      assertEquals(synced.body.revision, 2);
+      assert(Date.now() - startedAt < 15_000, "retries back off from seconds, not the minute heartbeat");
+      assertEquals(synced.body.sources, []);
+    } finally {
+      await daemon.stop();
     }
   });
 });

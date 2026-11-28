@@ -18,6 +18,7 @@ export type LogInventorySyncOptions = {
 export type LogInventorySync = { stop(): Promise<void> };
 
 const FAILURE_REMINDER_MS = 5 * 60_000;
+const FIRST_RETRY_MS = 5_000;
 
 /**
  * Keeps the dashboard's catalog of this host's listed log sources current.
@@ -49,8 +50,10 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
 
   async function sync(): Promise<void> {
     const policy = await readPolicy(options.dir);
-    // A new local revision goes out at once; while failing, retry on the heartbeat only.
-    const wait = policy.revision !== syncedRevision && !failures ? 0 : options.intervalMs;
+    // A new local revision goes out at once; failures back off from 5 s up to the heartbeat.
+    const wait = failures
+      ? Math.min(options.intervalMs, FIRST_RETRY_MS * 2 ** (failures - 1))
+      : policy.revision !== syncedRevision ? 0 : options.intervalMs;
     if (Date.now() - lastAttemptAt < wait) return;
     lastAttemptAt = Date.now();
     const payload = inventoryPayload(policy, await scanDocker(options.dockerSocket));

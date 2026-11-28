@@ -6,10 +6,16 @@ import { authenticate, authenticateAgent, bearerToken } from "../utils/auth";
 // - WS handshakes pass through to the `upgrade` hook in api/ws.ts, which
 //   consumes the ticket. Plain HTTP on /api/ws is denied.
 // - POST /api/metrics, POST /api/ws-ticket: operator Basic OR enrolled-agent Bearer.
+// - AGENT_ONLY routes (log source sync): enrolled-agent Bearer only; operators
+//   get 403. The verified principal is left on event.context.agent so the
+//   handler takes the system from the token without a second scrypt pass.
 // - Everything else (API and pages): operator Basic only.
 const AGENT_AND_OPERATOR: Record<string, string[]> = {
   "/api/metrics": ["POST"],
   "/api/ws-ticket": ["POST"],
+};
+const AGENT_ONLY: Record<string, string[]> = {
+  "/api/logs/sync": ["POST"],
 };
 
 if (!process.env.NUXT_BASIC_AUTH_USERS?.trim()) {
@@ -71,6 +77,16 @@ export default defineEventHandler(async (event) => {
     // Real handshakes carry Upgrade: websocket and are decided by the upgrade
     // hook (ticket auth); anything else on this path is denied.
     if ((getHeader(event, "upgrade") ?? "").toLowerCase() === "websocket") return;
+    deny(event);
+  }
+
+  if (AGENT_ONLY[pathname]?.includes(event.method)) {
+    const agent = await authenticateAgent(bearerToken(getHeader(event, "authorization")));
+    if (agent) {
+      event.context.agent = agent;
+      return;
+    }
+    if (authenticate(event)) forbidden(event);
     deny(event);
   }
 

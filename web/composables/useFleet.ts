@@ -125,7 +125,7 @@ export function useFleet() {
   async function deleteSystem(name: string): Promise<boolean> {
     const confirmed = await confirm({
       title: `Delete ${name}?`,
-      description: "Deletes its stored metrics, alert setting and agent enrollment. This can't be undone.",
+      description: "Deletes its stored metrics, alert setting, log source list and agent enrollment. This can't be undone.",
       confirmLabel: "Delete system",
     });
     if (!confirmed) return false;
