@@ -41,7 +41,7 @@ export type FollowJournalOptions = {
   startedAt: number;
   maxLineBytes: number;
   signal: AbortSignal;
-  onLine: (line: JournalLogLine) => void;
+  onLine: (line: JournalLogLine, historical: boolean) => void;
   onGap?: () => void;
   onOpen?: () => void;
 };
@@ -215,6 +215,7 @@ export async function followJournalLogs(options: FollowJournalOptions): Promise<
   const selectorArgs = options.target === "kernel"
     ? ["-k", "--priority=0..4"]
     : [`--unit=${options.target}`];
+  const resumedAt = options.cursor ? Date.now() : null;
 
   let resumeArgs: string[];
   if (options.cursor) {
@@ -320,7 +321,7 @@ export async function followJournalLogs(options: FollowJournalOptions): Promise<
               lineBytes.set(part, buffer.length);
             }
             const parsed = parseJournalJsonLine(lineBytes, options.target, options.maxLineBytes, false);
-            if (parsed) options.onLine(parsed);
+            if (parsed) options.onLine(parsed, resumedAt !== null && (parsed.timeMs === null || parsed.timeMs <= resumedAt));
           }
           buffer = new Uint8Array(0);
           oversized = false;

@@ -13,9 +13,9 @@
     "generate:pwa-assets": "pwa-assets-generator --preset minimal-2023 public/logo.svg",
     "generate:vapid-keys": "node scripts/generate-vapid-keys.mjs",
     "test:s1": "node --test test/s1-auth.test.mjs",
-    "test:logs": "node --test test/logs-sources.test.mjs test/logs-capture.test.mjs test/logs-storage.test.mjs",
+    "test:logs": "node --test test/logs-sources.test.mjs test/logs-capture.test.mjs test/logs-storage.test.mjs test/logs-attention.test.mjs",
     "test:retention": "node --experimental-strip-types --test test/retention.test.mjs",
-    "test": "node --experimental-strip-types --test test/retention.test.mjs test/battery.test.mjs test/push.test.mjs test/uptime.test.mjs test/metrics.test.mjs && node --test test/s1-auth.test.mjs test/alerts.test.mjs test/logs-sources.test.mjs test/logs-capture.test.mjs test/logs-storage.test.mjs"
+    "test": "node --experimental-strip-types --test test/retention.test.mjs test/battery.test.mjs test/push.test.mjs test/uptime.test.mjs test/metrics.test.mjs && node --test test/s1-auth.test.mjs test/alerts.test.mjs test/logs-sources.test.mjs test/logs-capture.test.mjs test/logs-storage.test.mjs test/logs-attention.test.mjs"
   },
   "devDependencies": {
     "@flydotio/dockerfile": "^0.5.9",

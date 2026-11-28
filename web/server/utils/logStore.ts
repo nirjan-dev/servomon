@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { Worker } from "node:worker_threads";
+import type { AttentionFormat, AttentionPage, AttentionRule, AttentionSummary } from "../../shared/logAttention";
 
 // Separate SQLite log store (node:sqlite) under the persistent data root.
 // All database work runs on one worker thread; this module is the bounded
@@ -60,6 +61,8 @@ export type IngestRecord = {
   truncated: boolean;
   bytes: number;
   meta?: LogRecordMeta | null;
+  position?: string;
+  historical?: boolean;
 };
 
 export type LogEntry = {
@@ -209,12 +212,25 @@ export const logStore = {
     source: string;
     dropped: number;
     gap?: string | null;
+    allowSystemAlerts: boolean;
     records: IngestRecord[];
   }) => request<
-    | { status: "accepted"; accepted: number; storageDropped: number }
+    | { status: "accepted"; accepted: number; storageDropped: number; notification?: { system: string; count: number; rule: AttentionRule } }
     | { status: "duplicate" | "inactive"; accepted: 0 }
     | { status: "pressure"; accepted: 0; pressure: StoragePressure }
   >("ingest", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
+  attentionSummary: () => request<AttentionSummary>("attentionSummary", { maxAgeMs: LOG_MAX_AGE_MS }),
+  attentionList: (args: { acknowledged: boolean; before?: number; limit: number }) =>
+    request<AttentionPage>("attentionList", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
+  acknowledgeAttention: (id: number) => request<boolean>("acknowledgeAttention", { id, maxAgeMs: LOG_MAX_AGE_MS }),
+  attentionSettings: (system: string, agentId: string) =>
+    request<{ notifications: boolean; formats: { source: string; format: Exclude<AttentionFormat, "off"> }[] }>(
+      "attentionSettings", { system, agentId },
+    ),
+  setAttentionNotifications: (system: string, enabled: boolean) =>
+    request<void>("setAttentionNotifications", { system, enabled }),
+  setAttentionFormat: (args: { agentId: string; system: string; source: string; grant: string; format: AttentionFormat }) =>
+    request<void>("setAttentionFormat", args),
   query: (args: QueryArgs & { scanLimit: number; maxBytes: number }) =>
     request<QueryPage | null>("query", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
   context: (args: { system: string; around: number; count: number }) =>

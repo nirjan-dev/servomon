@@ -76,3 +76,13 @@ Log storage pauses new writes before reaching the 96 MiB database ceiling, 128 M
 To erase one source, pick it in **Logs › Browse**, choose **Purge this source's retained history**, and confirm the exact system and source ID. This removes its retained logs and associated attention evidence from Servomon, not other sources, host logs, backups or exports. Purge does not change host grants or capture mode. An active capture resumes with fresh output when the host checks in; use **Stop now** separately to stop future collection.
 
 Removing an enrollment refuses future uploads but preserves retained history. Deleting a system also deletes its source inventory, retained log data, associated log policies and attention evidence across its enrollments. Retired capture IDs and their host checkpoints cannot be reused.
+
+## Needs attention
+
+**Logs › Needs attention** groups emergencies, alerts and criticals (journal priorities 0–2) from captured journal sources. Captured Docker sources participate only if you select **JSON level** or **logfmt level** for that exact source under **Attention settings**. Only the structured `level` field with a value of `fatal` or `critical` qualifies. A new host grant starts Docker grouping Off. Ordinary errors, plain text and stderr alone never create groups.
+
+A group counts matching events from one source. A new event after 15 quiet minutes starts a new group. **View context** opens nearby retained logs; evidence can expire before the group. **Acknowledge** marks the group reviewed for all operators without deleting evidence or suggesting recovery. Overview shows only the count of groups awaiting review, not log text.
+
+External notifications are **Off** by default. Enable **Send critical log notifications** separately for each system in **Attention settings**. They require that system's **Alerts** toggle and an existing push or Discord configuration. Each new episode can trigger at most one attempt, subject to a 15-minute limit per system. Catch-up, events without a verifiable position or fresh source timestamp, and retries do not notify. Notices contain only a fixed reason, the system name and an occurrence count. The queue remains useful even if delivery is disabled or unsuccessful.
+
+Stopping capture or removing host permission does not erase history.

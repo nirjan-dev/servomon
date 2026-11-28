@@ -47,17 +47,21 @@ function setQuery(patch: Record<string, string | undefined>) {
 
 const system = computed({
   get: () => queryParam("system") ?? systems.value[0]?.system ?? "",
-  set: (value: string) => setQuery({ system: value, source: undefined }),
+  set: (value: string) => setQuery({ system: value, source: undefined, around: undefined }),
 });
 const sourceFilter = computed({
   get: () => queryParam("source") ?? ALL,
-  set: (value: string) => setQuery({ source: value === ALL ? undefined : value }),
+  set: (value: string) => setQuery({ source: value === ALL ? undefined : value, around: undefined }),
 });
 const range = computed({
   get: () => RANGES.find((r) => r.value === queryParam("range")) ?? RANGES[0]!,
   set: (value) => setQuery({ range: value.value === RANGES[0]!.value ? undefined : value.value }),
 });
 const rangeValue = computed({ get: () => range.value.value, set: (v: string) => (range.value = RANGES.find((r) => r.value === v)!) });
+const linkedEvidence = computed(() => {
+  const seq = Number(queryParam("around"));
+  return Number.isSafeInteger(seq) && seq > 0 ? seq : null;
+});
 
 const severities = ref<LogSeverity[]>([]);
 const stream = ref<LogStream | typeof ALL>(ALL);
@@ -86,7 +90,7 @@ async function refreshRetained(name: string) {
     if (request !== reportRequest) return;
     const prior = erasureCursor(report.value);
     report.value = next;
-    if (erasureCursor(next) > prior) reload();
+    if (erasureCursor(next) > prior) refreshErasedView();
   } catch (error) {
     console.log({ error });
   }
@@ -130,17 +134,18 @@ function clearFilters() {
 }
 
 const expanded = ref<Record<string, boolean>>({});
-const surrounding = ref<{ entries: LogEntry[]; focus: number | null; from: LogEntry } | null>(null);
+const surrounding = ref<{ entries: LogEntry[]; focus: number | null } | null>(null);
 const surroundingExpanded = ref<Record<string, boolean>>({});
+const contextFailed = ref(false);
+let contextRequest = 0;
 // On narrow screens the time, severity and stream filters fold behind a button.
 const moreFilters = ref(false);
-let viewGeneration = 0;
 
 function reload() {
   if (!system.value) return;
-  viewGeneration++;
   expanded.value = {};
-  surrounding.value = null;
+  if (linkedEvidence.value) return;
+  clearSurrounding();
   void load({
     system: system.value,
     source: sourceFilter.value === ALL ? undefined : sourceFilter.value,
@@ -151,19 +156,48 @@ function reload() {
   });
 }
 
-watch([system, sourceFilter, range, severities, stream, appliedFind], reload, { immediate: true, deep: true });
+watch([system, sourceFilter, range, severities, stream, appliedFind, linkedEvidence], reload, { immediate: true, deep: true });
 
-async function showSurrounding(entry: LogEntry) {
-  const view = viewGeneration;
-  try {
-    const result = await context(system.value, entry.seq);
-    if (view !== viewGeneration) return;
-    surrounding.value = { ...result, from: entry };
-    surroundingExpanded.value = result.focus === null ? {} : { [`c${result.focus}`]: true };
-  } catch (error) {
-    console.log({ error });
-    useToast().add({ title: "Couldn't load surrounding entries", color: "error" });
+function clearSurrounding() {
+  contextRequest++;
+  surrounding.value = null;
+  contextFailed.value = false;
+}
+
+function refreshErasedView() {
+  if (linkedEvidence.value) {
+    clearSurrounding();
+    void showSurrounding(linkedEvidence.value);
+  } else {
+    reload();
   }
+}
+
+async function showSurrounding(seq: number) {
+  const id = ++contextRequest;
+  contextFailed.value = false;
+  try {
+    const result = await context(system.value, seq);
+    if (id !== contextRequest) return;
+    surrounding.value = result;
+    surroundingExpanded.value = result.focus === null ? {} : { [`c${result.focus}`]: true };
+  } catch {
+    if (id !== contextRequest) return;
+    if (linkedEvidence.value) contextFailed.value = true;
+    else useToast().add({ title: "Couldn't load surrounding entries", color: "error" });
+  }
+}
+
+watch([system, linkedEvidence], ([name, seq]) => {
+  if (!name || !seq) return;
+  clearSurrounding();
+  setFollowing(false);
+  void showSurrounding(seq);
+}, { immediate: true });
+
+function closeSurrounding() {
+  clearSurrounding();
+  if (linkedEvidence.value) setQuery({ around: undefined });
 }
 
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -311,7 +345,7 @@ async function purgeHistory() {
       confirmLabel: "Purge history",
     })) return;
     await $fetch("/api/logs/purge", { method: "POST", body: { system: systemName, source, confirmed: true } });
-    if (system.value === systemName && (sourceFilter.value === ALL || sourceFilter.value === source)) reload();
+    if (system.value === systemName && (sourceFilter.value === ALL || sourceFilter.value === source)) refreshErasedView();
     await refreshCatalog();
     toast.add({ title: "Source history purged", color: "success" });
   } catch {
@@ -421,7 +455,7 @@ const emptyText = computed(() => {
 <template>
   <div :class="PAGE_CONTENT">
     <UEmpty
-      v-if="catalogLoaded && !systems.length"
+      v-if="catalogLoaded && !systems.length && !system"
       icon="i-lucide-scroll-text"
       title="No enrolled agents"
       description="Captured logs appear here once an agent is enrolled and its host owner permits capture."
@@ -491,7 +525,7 @@ const emptyText = computed(() => {
               color="neutral"
               variant="outline"
               size="sm"
-              :disabled="Boolean(surrounding)"
+              :disabled="Boolean(surrounding || linkedEvidence)"
               @click="setFollowing(!following)"
             />
           </div>
@@ -601,19 +635,23 @@ const emptyText = computed(() => {
         :actions="[{ label: 'Retry', color: 'neutral', variant: 'outline', onClick: reload }]"
       />
 
-      <AppPanel v-if="surrounding" flush>
+      <AppPanel v-if="surrounding || linkedEvidence" flush>
         <template #header>
           <h2 class="text-sm font-semibold text-highlighted">
             Surrounding entries
             <span class="font-normal text-muted">
-              · {{ sourceLabel(surrounding.from) }} · all severities, no text filter
+              · all severities, no text filter
             </span>
           </h2>
         </template>
         <template #actions>
-          <UButton label="Back to results" icon="i-lucide-arrow-left" color="neutral" variant="outline" size="sm" @click="surrounding = null" />
+          <UButton label="Back to results" icon="i-lucide-arrow-left" color="neutral" variant="outline" size="sm" @click="closeSurrounding" />
         </template>
+        <UAlert v-if="contextFailed" title="Couldn't load retained evidence" color="error"
+          :actions="[{ label: 'Retry', onClick: () => linkedEvidence && showSurrounding(linkedEvidence) }]" />
+        <USkeleton v-else-if="!surrounding" class="m-4 h-24" />
         <UTable
+          v-else
           v-model:expanded="surroundingExpanded"
           :data="surrounding.entries"
           :columns="contextColumns"
@@ -627,7 +665,7 @@ const emptyText = computed(() => {
         </UTable>
       </AppPanel>
 
-      <AppPanel v-show="!surrounding" flush>
+      <AppPanel v-show="!surrounding && !linkedEvidence" flush>
         <template #header>
           <h2 class="text-sm font-semibold text-highlighted">
             Entries <span class="font-normal text-muted">· newest first</span>
@@ -644,7 +682,7 @@ const emptyText = computed(() => {
           :empty="emptyText"
         >
           <template #expanded="{ row }">
-            <LogEntryDetails :entry="row.original" surrounding-action @surrounding="showSurrounding(row.original)" />
+            <LogEntryDetails :entry="row.original" surrounding-action @surrounding="showSurrounding(row.original.seq)" />
           </template>
         </UTable>
         <div v-if="older !== null || partial" class="flex flex-wrap items-center gap-3 border-t border-default p-3">

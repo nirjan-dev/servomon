@@ -290,32 +290,44 @@ Deno.test("a logging driver that cannot be read back is reported as unsupported"
   });
 });
 
-Deno.test("a restarted agent resumes after the last delivered record instead of uploading the session again", async () => {
+Deno.test("Docker resume skips the acknowledged occurrence, not new identical lines at its timestamp", async () => {
   await withHost(async (host) => {
     assertEquals((await cli(host, ["share", sourceId(PROXY_ID), "--timed-only"])).code, 0);
     const startedAt = Date.now();
-    const first = startDaemon(host, { sessions: sessionFor(PROXY_ID, startedAt, 60_000) });
+    const first = startDaemon(host, { sessions: sessionFor(PROXY_ID, startedAt, 60_000), attentionPositions: true });
     const delivered = nsAt(Date.now()) + 123_456n;
     try {
       await waitForStream(host, first, PROXY_ID);
-      await host.engine.emit(PROXY_ID, "stdout", ["before restart\n"], delivered);
+      await host.engine.emit(PROXY_ID, "stdout", ["same message\n"], delivered);
       await first.waitFor(() => accepted(first).length === 1, "the record is delivered");
+      assertEquals(accepted(first)[0].position, `${delivered}:1`);
       // Give the agent a moment to checkpoint after the acknowledgement.
       await new Promise((r) => setTimeout(r, 300));
     } finally {
       await first.stop();
     }
-    const second = startDaemon(host, { sessions: sessionFor(PROXY_ID, startedAt, 60_000) });
+    const second = startDaemon(host, { sessions: sessionFor(PROXY_ID, startedAt, 60_000), attentionPositions: true });
     try {
       await waitForStream(host, second, PROXY_ID);
       const resumed = host.engine.logRequests.at(-1)!.since;
       assertEquals(resumed, `${delivered / 1_000_000_000n}.${(delivered % 1_000_000_000n).toString().padStart(9, "0")}`);
-      // The engine replays the boundary line; the agent does not send it twice.
-      await host.engine.emit(PROXY_ID, "stdout", ["before restart\n"], delivered);
+      // Native overlap contains both the acknowledged occurrence and a new
+      // identical occurrence with the same timestamp.
+      await host.engine.emit(PROXY_ID, "stdout", ["same message\n"], delivered);
+      await host.engine.emit(PROXY_ID, "stdout", ["same message\n"], delivered);
       await host.engine.emit(PROXY_ID, "stdout", ["after restart\n"], delivered + 1n);
-      await second.waitFor(() => accepted(second).length >= 1, "new records are delivered");
+      await host.engine.emit(PROXY_ID, "stdout", ["live\n"], nsAt(Date.now()));
+      await second.waitFor(() => accepted(second).length >= 3, "new records are delivered");
       await new Promise((r) => setTimeout(r, 1_500));
-      assertEquals(accepted(second).map((r) => r.message), ["after restart"]);
+      assertEquals(accepted(second).slice(0, 2).map((r) => [r.message, r.position]), [
+        ["same message", `${delivered}:2`],
+        ["after restart", `${delivered + 1n}:1`],
+      ]);
+      // Equal or later timestamps can still be present before reopening.
+      // Keep genuine occurrences for review, but only live output can page.
+      assertEquals(accepted(second).map((r) => [r.message, r.historical]), [
+        ["same message", true], ["after restart", true], ["live", undefined],
+      ]);
     } finally {
       await second.stop();
     }
@@ -583,10 +595,11 @@ esac
     };
 
     // 1. Initial run captures c-1 and checkpoints the opaque cursor.
-    const first = startDaemon(host, { sessions });
+    const first = startDaemon(host, { sessions, attentionPositions: true });
     try {
       await first.waitFor(() => accepted(first).length === 1, "first entry delivered");
       assertEquals(accepted(first)[0].message, "first entry");
+      assertEquals(accepted(first)[0].position, "c-1");
       assertEquals(first.uploads[0].gap, undefined);
       await new Promise((r) => setTimeout(r, 300));
     } finally {
@@ -607,10 +620,12 @@ esac
     // 3. Force checkpoint back to c-1, simulate journal rotation (cursor check returns c-99 != c-1): records gap and uses bounded catch-up.
     await Deno.writeTextFile(`${host.dir}/log-checkpoints.json`, JSON.stringify({ [SESSION]: "c-1" }));
     await Deno.writeTextFile(modeFile, "expired");
-    const third = startDaemon(host, { sessions });
+    const third = startDaemon(host, { sessions, attentionPositions: true });
     try {
       await third.waitFor(() => accepted(third).length === 1, "catch-up entry delivered");
       assertEquals(accepted(third)[0].message, "bounded catch-up after gap");
+      assertEquals(accepted(third)[0].position, "c-100");
+      assertEquals(accepted(third)[0].historical, true);
       assertEquals(third.uploads[0].gap, "cursor");
       const calls = await Deno.readTextFile(callsFile);
       assert(calls.includes("-n 200") && calls.includes("--since="), "expired cursor uses bounded catch-up");
