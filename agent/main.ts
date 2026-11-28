@@ -46,7 +46,7 @@ if (selfCommand) {
     Deno.exit(1);
   }
 }
-// Local log-source management: needs no server URL, token or enrollment.
+// Log-source management runs before daemon startup; only review needs enrollment.
 const logsCommand = parseLogsCommand(Deno.args);
 if (logsCommand instanceof Error) {
   console.error(logsCommand.message);
@@ -62,7 +62,7 @@ if (logsCommand) {
 }
 const enrollOnly = Deno.args.length === 1 && Deno.args[0] === "enroll";
 if (Deno.args.length && !enrollOnly) {
-  console.error("Usage: servomon-agent [enroll | logs <scan|manage|share|remove|status> | upgrade [--version vX.Y.Z | --check] | uninstall | --version]");
+  console.error("Usage: servomon-agent [enroll | logs <scan|manage|share|remove|review|status> | upgrade [--version vX.Y.Z | --check] | uninstall | --version]");
   Deno.exit(1);
 }
 const LOG_LEVEL = Deno.env.get("LOG_LEVEL");

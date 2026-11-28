@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { DropdownMenuItem } from "@nuxt/ui";
+import LogAccessRequestControl from "./LogAccessRequestControl.vue";
 import { useNow } from "~/composables/useFreshness";
 import type { CaptureSelection, LogCapture, LogSource } from "~/composables/useLogSources";
 
@@ -7,7 +8,7 @@ import type { CaptureSelection, LogCapture, LogSource } from "~/composables/useL
 // countdown or continuous Always indicator, stop confirmation, replacement
 // review, and the start actions the host grant allows.
 const props = defineProps<{ system: string; source: LogSource; syncedAt?: number | null; compact?: boolean }>();
-const emit = defineEmits<{ change: [selection: CaptureSelection]; reviewReplacement: [sourceId: string] }>();
+const emit = defineEmits<{ change: [selection: CaptureSelection]; reviewReplacement: [sourceId: string]; accessRequested: [] }>();
 
 const now = useNow();
 const LEASE_MS = 60_000;
@@ -178,5 +179,12 @@ const debugItems = computed<DropdownMenuItem[]>(() =>
         </span>
       </template>
     </template>
+    <LogAccessRequestControl
+      v-if="source.requestDestination || source.accessRequest"
+      :key="`${system}:${source.id}`"
+      :system="system"
+      :source="source"
+      @requested="emit('accessRequested')"
+    />
   </div>
 </template>

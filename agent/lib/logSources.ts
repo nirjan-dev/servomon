@@ -11,6 +11,7 @@
 // scan never writes the policy, so scanning cannot publish or unhide anything.
 
 import { EngineError, type EngineFailure, engineGetJson } from "./dockerEngine.ts";
+import { approvalInScope, type HostApproval, type ReviewScope } from "./logReviewScope.ts";
 
 export type SourceKind = "docker" | "journal";
 /**
@@ -56,6 +57,8 @@ export type PolicyEntry = {
    * one, so a re-shared source starts Off.
    */
   grant?: string;
+  /** A reviewed grant overlays list-only exposure and never changes that base level. */
+  approval?: HostApproval;
   updatedAt: number;
 };
 
@@ -307,6 +310,41 @@ export function changeFor(candidate: Candidate | PolicyEntry & { id: string }, f
 
 const LOCK_FILE = "log-sources.lock";
 
+async function updatePolicy(dir: string, baseRevision: number, update: (policy: Policy) => Promise<void>): Promise<Policy> {
+  const lock = await Deno.open(`${dir}/${LOCK_FILE}`, { create: true, write: true, mode: 0o600 });
+  try {
+    await lock.lock(true);
+    const policy = await readPolicy(dir);
+    if (policy.revision !== baseRevision) {
+      throw new PolicyConflict(`the local policy changed since this preview (revision ${baseRevision} -> ${policy.revision})`);
+    }
+    await update(policy);
+    policy.revision++;
+    const path = `${dir}/${POLICY_FILE}`;
+    const tmp = `${path}.tmp-${Deno.pid}`;
+    await Deno.writeTextFile(tmp, JSON.stringify(policy, null, 2) + "\n", { mode: 0o600 });
+    await Deno.rename(tmp, path);
+    return policy;
+  } finally {
+    lock.close();
+  }
+}
+
+/** Installs a reviewed grant only after the exact list-only policy is rechecked under its lock. */
+export function installLogApproval(
+  dir: string,
+  baseRevision: number,
+  id: string,
+  confirm: () => Promise<HostApproval>,
+): Promise<Policy> {
+  return updatePolicy(dir, baseRevision, async (policy) => {
+    const entry = policy.sources[id];
+    if (entry?.exposure !== "list") throw new PolicyConflict("this source is no longer list-only");
+    entry.approval = await confirm();
+    entry.updatedAt = Date.now();
+  });
+}
+
 /**
  * Applies previewed changes all-or-nothing. Rejects with PolicyConflict when
  * the policy moved past `baseRevision`, or when a source being newly exposed
@@ -320,13 +358,7 @@ export async function applyChanges(
   changes: ExposureChange[],
   rescan: () => Promise<Scan>,
 ): Promise<Policy> {
-  const lock = await Deno.open(`${dir}/${LOCK_FILE}`, { create: true, write: true, mode: 0o600 });
-  try {
-    await lock.lock(true);
-    const policy = await readPolicy(dir);
-    if (policy.revision !== baseRevision) {
-      throw new PolicyConflict(`the local policy changed since this preview (revision ${baseRevision} -> ${policy.revision})`);
-    }
+  return updatePolicy(dir, baseRevision, async (policy) => {
     const widening = changes.filter((change) => EXPOSURE_RANK[change.to] > EXPOSURE_RANK[change.from]);
     const current = new Map<string, Candidate>();
     if (widening.length) {
@@ -356,15 +388,7 @@ export async function applyChanges(
         updatedAt: now,
       };
     }
-    policy.revision++;
-    const path = `${dir}/${POLICY_FILE}`;
-    const tmp = `${path}.tmp-${Deno.pid}`;
-    await Deno.writeTextFile(tmp, JSON.stringify(policy, null, 2) + "\n", { mode: 0o600 });
-    await Deno.rename(tmp, path);
-    return policy;
-  } finally {
-    lock.close();
-  }
+  });
 }
 
 /** The running agent's last acknowledged inventory sync. */
@@ -405,6 +429,7 @@ export type CaptureReport = {
  */
 export type InventoryPayload = {
   revision: number;
+  reviewDestination?: string;
   coverage: {
     docker: { status: "ok" } | { status: "unavailable"; reason: EngineFailure };
     journal: { status: "ok" } | { status: "unavailable"; reason: EngineFailure };
@@ -416,13 +441,14 @@ export type InventoryPayload = {
     state: SourceState;
     access: Exclude<Exposure, "hidden">;
     grant?: string;
+    approval?: string;
     replacedBy?: string;
   }[];
   /** What the agent is doing for each capture session it knows (see logCapture.ts). */
   captures: CaptureReport[];
 };
 
-export function inventoryPayload(policy: Policy, scan: Scan, captures: CaptureReport[]): InventoryPayload {
+export function inventoryPayload(policy: Policy, scan: Scan, captures: CaptureReport[], scope?: ReviewScope | null): InventoryPayload {
   const current = new Map(scan.sources.map((source) => [source.id, source]));
   const sources: InventoryPayload["sources"] = [];
   for (const [id, entry] of Object.entries(policy.sources)) {
@@ -432,6 +458,7 @@ export function inventoryPayload(policy: Policy, scan: Scan, captures: CaptureRe
     const replacedBy = !found && entry.kind === "docker" && scan.docker.status === "ok"
       ? scan.sources.find((s) => s.kind === "docker" && s.name === entry.name)?.id
       : undefined;
+    const approval = entry.exposure === "list" ? approvalInScope(entry.approval, scope) : undefined;
     sources.push({
       id,
       kind: entry.kind,
@@ -439,11 +466,13 @@ export function inventoryPayload(policy: Policy, scan: Scan, captures: CaptureRe
       state: found?.state ?? (kindCoverage.status === "ok" ? "missing" : "unknown"),
       access: entry.exposure,
       ...(entry.grant ? { grant: entry.grant } : {}),
+      ...(approval ? { approval: approval.request } : {}),
       ...(replacedBy ? { replacedBy } : {}),
     });
   }
   return {
     revision: policy.revision,
+    ...(scope ? { reviewDestination: scope.destination } : {}),
     coverage: {
       docker: scan.docker.status === "ok" ? { status: "ok" } : { status: "unavailable", reason: scan.docker.reason },
       journal: scan.journal.status === "ok" ? { status: "ok" } : { status: "unavailable", reason: scan.journal.reason },
