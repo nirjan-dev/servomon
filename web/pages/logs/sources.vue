@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { h, resolveComponent } from "vue";
+import LogCaptureControl from "~/components/LogCaptureControl.vue";
 import type { TableColumn } from "@nuxt/ui";
 import { ageLabel, useNow } from "~/composables/useFreshness";
 import {
@@ -14,12 +15,13 @@ import {
 } from "~/composables/useLogSources";
 import { PAGE_CONTENT } from "~/utils/layout";
 
-const { systems, loaded, failed } = useLogSources();
+const { systems, loaded, failed, setCapture } = useLogSources();
 const now = useNow();
 const route = useRoute();
 const router = useRouter();
 
 const UBadge = resolveComponent("UBadge");
+const UButton = resolveComponent("UButton");
 
 // The system scope may live in the URL (`?system=`); free-text search never does.
 const ALL = "all";
@@ -75,7 +77,8 @@ const STATE_COLOR: Record<string, "success" | "warning" | "info" | "neutral" | "
   missing: "error",
 };
 
-const columns: TableColumn<LogSource>[] = [
+// Columns close over the system so each row's capture control targets it.
+const columnsFor = (system: string): TableColumn<LogSource>[] => [
   {
     accessorKey: "name",
     header: "Source",
@@ -104,12 +107,37 @@ const columns: TableColumn<LogSource>[] = [
     cell: ({ row }) => h(UBadge, { label: ACCESS_LABEL[row.original.access], color: "neutral", variant: "outline" }),
   },
   {
+    id: "collection",
+    header: "Collection",
+    cell: ({ row }) =>
+      h(LogCaptureControl, {
+        system,
+        source: row.original,
+        compact: true,
+        onChange: (minutes: number | null) => setCapture(system, row.original, minutes),
+      }),
+  },
+  {
     accessorKey: "id",
     header: "ID",
     // Short container ID for reading; the full source ID is the identity.
     cell: ({ row }) =>
       h("span", { class: "font-mono text-xs text-muted", title: row.original.id }, row.original.id.split("/").pop()!.slice(0, 12)),
     meta: { class: { th: "hidden md:table-cell", td: "hidden md:table-cell" } },
+  },
+  {
+    id: "logs",
+    header: () => h("span", { class: "sr-only" }, "Logs"),
+    cell: ({ row }) =>
+      h(UButton, {
+        label: "Logs",
+        icon: "i-lucide-scroll-text",
+        color: "neutral",
+        variant: "ghost",
+        size: "sm",
+        to: { path: "/logs/browse", query: { system, source: row.original.id } },
+        "aria-label": `Browse logs of ${row.original.name}`,
+      }),
   },
 ];
 </script>
@@ -187,7 +215,7 @@ const columns: TableColumn<LogSource>[] = [
           <UTable
             v-else-if="entry.visible.length"
             :data="entry.visible"
-            :columns="columns"
+            :columns="columnsFor(entry.system)"
             :get-row-id="(row: LogSource) => row.id"
             :ui="{
               th: 'px-2.5 py-2.5 text-xs font-medium text-muted sm:px-4',

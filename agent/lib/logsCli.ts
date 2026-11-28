@@ -27,13 +27,21 @@ export type LogsCommand =
   | { action: "share"; ids: string[]; exposure: Exposure }
   | { action: "remove"; ids: string[] };
 
+const SHARE_FLAGS: Record<string, Exclude<Exposure, "hidden">> = {
+  "--list-only": "list",
+  "--timed-only": "timed",
+  "--allow-capture": "capture",
+};
+
 const USAGE = [
   "Usage: servomon-agent logs <command>",
-  "  scan                              list local log sources (nothing is shared)",
-  "  manage                            pick sources to list or hide, review, then apply",
-  "  share <source-id>... --list-only  let Servomon list these sources (names only, no log contents)",
-  "  remove <source-id>...             hide these sources from Servomon again",
-  "  status                            show what this host exposes and the last dashboard sync",
+  "  scan                                  list local log sources (nothing is shared)",
+  "  manage                                pick sources to list, permit capture or hide, review, then apply",
+  "  share <source-id>... --list-only      let Servomon list these sources (names only, no log contents)",
+  "  share <source-id>... --timed-only     also let operators capture output in Debug sessions of up to 1 hour",
+  "  share <source-id>... --allow-capture  also let operators capture output in Debug sessions of up to 4 hours",
+  "  remove <source-id>...                 hide these sources from Servomon again and stop any capture",
+  "  status                                show what this host exposes and the last dashboard sync",
 ].join("\n");
 
 /** Parses `logs …`; null when args are not a logs command. */
@@ -44,11 +52,11 @@ export function parseLogsCommand(args: string[]): LogsCommand | Error | null {
   if (action === "share") {
     const ids = rest.filter((arg) => !arg.startsWith("--"));
     const flags = rest.filter((arg) => arg.startsWith("--"));
-    if (flags.length !== 1 || flags[0] !== "--list-only") {
-      return new Error("logs share needs exactly one exposure level: --list-only\n" + USAGE);
+    if (flags.length !== 1 || !Object.hasOwn(SHARE_FLAGS, flags[0])) {
+      return new Error(`logs share needs exactly one exposure level: ${Object.keys(SHARE_FLAGS).join(", ")}\n${USAGE}`);
     }
     if (!ids.length) return new Error("logs share needs at least one source ID\n" + USAGE);
-    return { action, ids: [...new Set(ids)], exposure: "list" };
+    return { action, ids: [...new Set(ids)], exposure: SHARE_FLAGS[flags[0]] };
   }
   if (action === "remove") {
     if (!rest.length || rest.some((arg) => arg.startsWith("--"))) return new Error(USAGE);
@@ -80,7 +88,12 @@ export async function readAgentEnv(dir: string): Promise<Record<string, string>>
   return env;
 }
 
-const EXPOSURE_LABEL: Record<Exposure, string> = { hidden: "Hidden", list: "List only" };
+const EXPOSURE_LABEL: Record<Exposure, string> = {
+  hidden: "Hidden",
+  list: "List only",
+  timed: "Timed only",
+  capture: "Allow capture",
+};
 
 function table(rows: string[][]): string {
   const widths = rows[0].map((_, column) => Math.max(...rows.map((row) => row[column].length)));
@@ -129,7 +142,9 @@ async function scan(ctx: Context): Promise<number> {
   }
   if (rows.length) console.log(`\n${table([["Name", "Kind", "State", "Exposure", "Source ID"], ...rows])}\n`);
   console.log("Local scan only: nothing was shared or uploaded.");
-  if (found.sources.length) console.log("Share one with: servomon-agent logs share <source-id> --list-only");
+  if (found.sources.length) {
+    console.log("Share one with: servomon-agent logs share <source-id> --list-only | --timed-only | --allow-capture");
+  }
   return 0;
 }
 
@@ -143,6 +158,21 @@ function printPreview(ctx: Context, policy: Policy, changes: ExposureChange[]): 
   console.log(table(changes.map((c) => ["", EXPOSURE_LABEL[c.from], "->", EXPOSURE_LABEL[c.to], c.name, c.id])));
   if (changes.some((c) => c.to === "list")) {
     console.log("List only publishes each source's name, kind and state. Log contents are not read or uploaded.");
+  }
+  if (changes.some((c) => c.to === "timed")) {
+    console.log("Timed only also lets operators capture the source's output in Debug sessions of at most 1 hour each.");
+  }
+  if (changes.some((c) => c.to === "capture")) {
+    console.log("Allow capture also lets operators capture the source's output in Debug sessions of up to 4 hours.");
+  }
+  if (changes.some((c) => c.to === "timed" || c.to === "capture")) {
+    console.log(
+      "Capture starts Off: nothing is read until an operator starts a session. Captured output is stored on the server " +
+        "for up to 24 hours and every operator of that server can read it.",
+    );
+  }
+  if (changes.some((c) => c.from === "timed" || c.from === "capture")) {
+    console.log("Any running capture of a changed source stops; sharing again never resumes it.");
   }
   if (changes.some((c) => c.to === "hidden")) {
     console.log("Hidden sources leave the dashboard catalog at the next sync. Logs already stored by Servomon are kept.");
@@ -242,7 +272,8 @@ async function ask(read: () => Promise<string | null>, prompt: string): Promise<
   return await read();
 }
 
-const PICKER_HELP = "Commands: list <#...> | hide <#...> | find <text> | find (clear) | apply | quit";
+const PICKER_HELP = "Commands: list|timed|capture|hide <#...> | find <text> | find (clear) | apply | quit";
+const PICKER_VERBS: Record<string, Exposure> = { list: "list", timed: "timed", capture: "capture", hide: "hidden" };
 
 /**
  * Interactive picker. Only explicit edits count: an unchanged row keeps its
@@ -309,7 +340,7 @@ async function manage(ctx: Context): Promise<number> {
       render();
       continue;
     }
-    if (verb === "list" || verb === "hide") {
+    if (Object.hasOwn(PICKER_VERBS, verb)) {
       const numbers = args.map(Number);
       if (!numbers.length || numbers.some((n) => !Number.isInteger(n) || n < 1 || n > rows.length)) {
         console.log(`Pick row numbers between 1 and ${rows.length}.`);
@@ -317,7 +348,7 @@ async function manage(ctx: Context): Promise<number> {
       }
       for (const n of numbers) {
         const source = rows[n - 1];
-        const to: Exposure = verb === "list" ? "list" : "hidden";
+        const to = PICKER_VERBS[verb];
         if (to === exposureOf(policy, source.id)) edits.delete(source.id);
         else edits.set(source.id, to);
       }

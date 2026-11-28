@@ -1,9 +1,14 @@
 import type { AgentPrincipal } from "../../utils/auth";
 import { inventorySyncSchema, MAX_SYNC_BYTES, saveInventory } from "../../utils/logSources";
+import { logStore } from "../../utils/logStore";
 
 // Agent-only (middleware): an enrolled agent replaces its own system's log
-// source inventory. The system comes from the token, never the body, and log
-// traffic never refreshes metric freshness (no touchAgent).
+// source inventory and learns which capture sessions are active for it. The
+// system comes from the token, never the body, and log traffic never
+// refreshes metric freshness (no touchAgent).
+//
+// A session whose host grant changed or disappeared in this inventory ends
+// here, so re-sharing a source starts Off.
 export default defineEventHandler(async (event) => {
   const agent = event.context.agent as AgentPrincipal | undefined;
   if (!agent) throw createError({ statusCode: 401, statusMessage: "Authentication required" });
@@ -23,6 +28,15 @@ export default defineEventHandler(async (event) => {
 
   const syncedAt = await saveInventory(agent, parsed.data);
   if (syncedAt === null) throw createError({ statusCode: 401, statusMessage: "Authentication required" });
+  const sessions = await logStore.syncSessions({
+    agentId: agent.agentId,
+    grants: parsed.data.sources.flatMap((s) => (s.grant ? [[s.id, s.grant] as [string, string]] : [])),
+    captures: parsed.data.captures,
+  });
   setHeader(event, "Cache-Control", "no-store");
-  return { syncedAt, revision: parsed.data.revision };
+  return {
+    syncedAt,
+    revision: parsed.data.revision,
+    sessions: sessions.map((s) => ({ source: s.source, session: s.session, grant: s.grant, startedAt: s.startedAt, until: s.until })),
+  };
 });

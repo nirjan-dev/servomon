@@ -6,7 +6,7 @@ import { authenticate, authenticateAgent, bearerToken } from "../utils/auth";
 // - WS handshakes pass through to the `upgrade` hook in api/ws.ts, which
 //   consumes the ticket. Plain HTTP on /api/ws is denied.
 // - POST /api/metrics, POST /api/ws-ticket: operator Basic OR enrolled-agent Bearer.
-// - AGENT_ONLY routes (log source sync): enrolled-agent Bearer only; operators
+// - AGENT_ONLY routes (log source sync, log batches): enrolled-agent Bearer only; operators
 //   get 403. The verified principal is left on event.context.agent so the
 //   handler takes the system from the token without a second scrypt pass.
 // - Everything else (API and pages): operator Basic only.
@@ -16,6 +16,7 @@ const AGENT_AND_OPERATOR: Record<string, string[]> = {
 };
 const AGENT_ONLY: Record<string, string[]> = {
   "/api/logs/sync": ["POST"],
+  "/api/logs/batch": ["POST"],
 };
 
 if (!process.env.NUXT_BASIC_AUTH_USERS?.trim()) {

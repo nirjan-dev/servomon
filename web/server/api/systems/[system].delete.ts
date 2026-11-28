@@ -1,5 +1,6 @@
 import { deleteSystemData } from "../../utils/metricsStore";
 import { deleteInventory } from "../../utils/logSources";
+import { logStore } from "../../utils/logStore";
 import { findAgentBySystem, removeAgent } from "../../utils/agentStore";
 import { closeAgentSockets } from "../ws";
 
@@ -20,5 +21,6 @@ export default defineEventHandler(async (event) => {
   }
   await deleteSystemData(system);
   await deleteInventory(system);
+  await logStore.deleteSystem(system);
   return { status: "deleted" as const, system, agentRemoved: !!agent };
 });

@@ -1,0 +1,74 @@
+import { z } from "zod";
+import { getAgent } from "../../utils/agentStore";
+import type { AgentPrincipal } from "../../utils/auth";
+import { DOCKER_SOURCE_ID } from "../../utils/logSources";
+import { LogStoreBusy, logStore } from "../../utils/logStore";
+
+// Agent-only (middleware): one bounded batch of records captured for an
+// active session of this agent. The batch ID makes retries idempotent: a
+// batch already committed is acknowledged without storing it again. Batches
+// for sessions that were stopped, expired, revoked or belong to another agent
+// or source get 409 and nothing is stored. Never touches metric freshness.
+const MAX_BATCH_BYTES = 64 * 1024;
+const MAX_MESSAGE_BYTES = 8 * 1024;
+
+const SEVERITIES = ["emergency", "alert", "critical", "error", "warning", "notice", "info", "debug", "unknown"] as const;
+
+const recordSchema = z
+  .object({
+    time: z.number().int().nonnegative().nullable(),
+    stream: z.enum(["stdout", "stderr", "tty"]),
+    severity: z.enum(SEVERITIES),
+    message: z.string().refine((m) => Buffer.byteLength(m) <= MAX_MESSAGE_BYTES),
+    truncated: z.boolean(),
+  })
+  .strict();
+
+const batchSchema = z
+  .object({
+    batch: z.string().uuid(),
+    session: z.string().uuid(),
+    source: z.string().regex(DOCKER_SOURCE_ID),
+    /** Records the agent had to drop before this batch (queue full). */
+    dropped: z.number().int().nonnegative().max(1e9),
+    records: z.array(recordSchema).min(1).max(1000),
+  })
+  .strict();
+
+// Terminal control sequences (CSI/OSC) and other control characters except tab and newline.
+const ESCAPES = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
+
+export default defineEventHandler(async (event) => {
+  const agent = event.context.agent as AgentPrincipal | undefined;
+  if (!agent) throw createError({ statusCode: 401, statusMessage: "Authentication required" });
+
+  const declared = Number(getHeader(event, "content-length") ?? 0);
+  if (declared > MAX_BATCH_BYTES) throw createError({ statusCode: 413, statusMessage: "Batch too large" });
+  const raw = (await readRawBody(event, "utf8")) ?? "";
+  if (Buffer.byteLength(raw) > MAX_BATCH_BYTES) throw createError({ statusCode: 413, statusMessage: "Batch too large" });
+  let body: unknown;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    throw createError({ statusCode: 400, statusMessage: "Invalid batch" });
+  }
+  const parsed = batchSchema.safeParse(body);
+  if (!parsed.success) throw createError({ statusCode: 400, statusMessage: "Invalid batch" });
+  // A request authenticated just before its agent was removed must not write.
+  if (!(await getAgent(agent.agentId))) throw createError({ statusCode: 401, statusMessage: "Authentication required" });
+
+  const records = parsed.data.records.map((r) => {
+    const message = r.message.replace(ESCAPES, "");
+    return { ...r, message, bytes: Buffer.byteLength(message) };
+  });
+  let result;
+  try {
+    result = await logStore.ingest({ ...parsed.data, agentId: agent.agentId, records });
+  } catch (error) {
+    if (error instanceof LogStoreBusy) throw createError({ statusCode: 503, statusMessage: "Log store busy" });
+    throw error;
+  }
+  if (result.status === "inactive") throw createError({ statusCode: 409, statusMessage: "Capture session is not active" });
+  setHeader(event, "Cache-Control", "no-store");
+  return { accepted: result.accepted, duplicate: result.status === "duplicate" };
+});

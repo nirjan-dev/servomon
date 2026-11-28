@@ -1,0 +1,368 @@
+// Timed Docker debug capture through the production server's public
+// interfaces: hosts grant capture (agent sync), operators start and stop
+// Debug sessions, agents upload bounded batches for active sessions, and
+// operators browse what was captured. The server clock is a test clock, so
+// deadlines and the 24 h age cap are crossed without waiting.
+import test, { after, before } from "node:test";
+import assert from "node:assert/strict";
+import { BASIC, bearer, call, enrollAgent, startServer } from "./helpers/server.mjs";
+
+const ENGINE = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+const MIN = 60_000;
+const sourceId = (char) => `docker:${ENGINE}/${char.repeat(64)}`;
+const grantFor = (char, n = 1) => `grant-${char}-${n}-0000`;
+/** A listed source; `access` is the host grant (list, timed, capture). */
+function source(char, name, access = "timed", overrides = {}) {
+  return {
+    id: sourceId(char),
+    kind: "docker",
+    name,
+    state: "running",
+    access,
+    ...(access === "list" ? {} : { grant: grantFor(char) }),
+    ...overrides,
+  };
+}
+const inventory = (sources, overrides = {}) => ({ revision: 1, coverage: { docker: { status: "ok" } }, sources, ...overrides });
+
+let server;
+let base;
+
+before(async () => {
+  server = await startServer();
+  base = server.base;
+});
+
+after(async () => {
+  await server?.stop();
+});
+
+const sync = (token, body) => call(base, "/api/logs/sync", { method: "POST", auth: bearer(token), json: body });
+const setMode = (body) => call(base, "/api/logs/capture", { method: "POST", auth: BASIC, json: body });
+const upload = (token, body) => call(base, "/api/logs/batch", { method: "POST", auth: bearer(token), json: body });
+const query = (body) => call(base, "/api/logs/query", { method: "POST", auth: BASIC, json: body });
+
+async function catalogSource(system, id) {
+  const res = await call(base, "/api/logs/sources", { auth: BASIC });
+  assert.equal(res.status, 200);
+  return res.body.systems.find((s) => s.system === system)?.sources.find((s) => s.id === id);
+}
+
+let batchCounter = 0;
+const batchId = () => `00000000-0000-4000-8000-${String(++batchCounter).padStart(12, "0")}`;
+const record = (message, overrides = {}) => ({ time: null, stream: "stdout", severity: "unknown", message, truncated: false, ...overrides });
+
+/** Enrolls a system whose host grants the given sources, and syncs them. */
+async function host(system, sources) {
+  const agent = await enrollAgent(base, system);
+  const res = await sync(agent.token, inventory(sources));
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  return agent;
+}
+
+/** Starts Debug for `minutes` and returns the session id the agent learns from its next sync. */
+async function startDebug(agent, sources, id, minutes = 15) {
+  const started = await setMode({ system: agent.system, source: id, mode: "debug", minutes });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  const synced = await sync(agent.token, inventory(sources));
+  const session = synced.body.sessions.find((s) => s.source === id);
+  assert.ok(session, "the agent learns the session from its sync");
+  return session;
+}
+
+test("the host grant decides which Debug durations are offered and accepted; new grants start Off", async () => {
+  const sources = [source("a", "listed", "list"), source("b", "timed", "timed"), source("c", "capture", "capture")];
+  const agent = await host("cap-grants", sources);
+
+  const listed = await catalogSource("cap-grants", sourceId("a"));
+  const timed = await catalogSource("cap-grants", sourceId("b"));
+  const capture = await catalogSource("cap-grants", sourceId("c"));
+  assert.deepEqual(listed.debugMinutes, []);
+  assert.deepEqual(timed.debugMinutes, [15, 60]);
+  assert.deepEqual(capture.debugMinutes, [15, 60, 240]);
+  for (const s of [listed, timed, capture]) assert.equal(s.capture, null, `${s.name} starts Off`);
+
+  const rejected = [
+    ["a list-only source", { source: sourceId("a"), mode: "debug", minutes: 15 }, 403],
+    ["4 h under a timed-only grant", { source: sourceId("b"), mode: "debug", minutes: 240 }, 403],
+    ["a duration that is not offered", { source: sourceId("c"), mode: "debug", minutes: 30 }, 400],
+    ["Always", { source: sourceId("c"), mode: "always" }, 400],
+    ["an unknown source", { source: sourceId("f"), mode: "debug", minutes: 15 }, 404],
+  ];
+  for (const [label, body, status] of rejected) {
+    const res = await setMode({ system: "cap-grants", ...body });
+    assert.equal(res.status, status, `${label}: ${JSON.stringify(res.body)}`);
+  }
+  assert.equal((await sync(agent.token, inventory(sources))).body.sessions.length, 0, "nothing was started");
+
+  const hour = await setMode({ system: "cap-grants", source: sourceId("b"), mode: "debug", minutes: 60 });
+  assert.equal(hour.status, 200, JSON.stringify(hour.body));
+  const four = await setMode({ system: "cap-grants", source: sourceId("c"), mode: "debug", minutes: 240 });
+  assert.equal(four.status, 200, JSON.stringify(four.body));
+  const shown = await catalogSource("cap-grants", sourceId("b"));
+  assert.equal(shown.capture.mode, "debug");
+  assert.equal(shown.capture.until - shown.capture.startedAt, 60 * MIN);
+  assert.equal(shown.capture.applied, "pending", "not collecting until the host reports it");
+  assert.equal((await setMode({ system: "cap-grants", source: sourceId("b"), mode: "debug", minutes: 15 })).status, 409);
+});
+
+test("only operators change capture modes, and only with a same-origin JSON request", async () => {
+  const sources = [source("a", "proxy")];
+  const agent = await host("cap-auth", sources);
+  const body = { system: "cap-auth", source: sourceId("a"), mode: "debug", minutes: 15 };
+  assert.equal((await call(base, "/api/logs/capture", { method: "POST", json: body })).status, 401);
+  assert.equal((await call(base, "/api/logs/capture", { method: "POST", auth: bearer(agent.token), json: body })).status, 401);
+  const form = await fetch(`${base}/api/logs/capture`, {
+    method: "POST",
+    headers: { authorization: BASIC, "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ system: "cap-auth" }),
+  });
+  assert.equal(form.status, 403);
+  const crossSite = await call(base, "/api/logs/capture", { method: "POST", auth: BASIC, json: body, headers: { origin: "https://evil.example" } });
+  assert.equal(crossSite.status, 403);
+  assert.equal((await sync(agent.token, inventory(sources))).body.sessions.length, 0);
+});
+
+test("an agent uploads idempotent batches for its active session and operators browse them newest first", async () => {
+  const sources = [source("a", "proxy")];
+  const agent = await host("cap-ingest", sources);
+  const session = await startDebug(agent, sources, sourceId("a"));
+  assert.equal(session.grant, grantFor("a"));
+  assert.ok(session.until > session.startedAt);
+
+  const first = { batch: batchId(), session: session.session, source: sourceId("a"), dropped: 0, records: [record("line one"), record("line two", { stream: "stderr" })] };
+  const res = await upload(agent.token, first);
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(res.body.accepted, 2);
+  // A retry of the same batch (lost acknowledgement) is acknowledged without storing it twice.
+  const retry = await upload(agent.token, first);
+  assert.equal(retry.status, 200);
+  assert.equal(retry.body.duplicate, true);
+  await upload(agent.token, { ...first, batch: batchId(), records: [record("line three", { time: 1_700_000_000_123 })] });
+
+  const page = await query({ system: "cap-ingest" });
+  assert.equal(page.status, 200, JSON.stringify(page.body));
+  assert.match(page.headers.get("cache-control") ?? "", /no-store/);
+  assert.deepEqual(page.body.entries.map((e) => e.message), ["line three", "line two", "line one"]);
+  const [three, two] = page.body.entries;
+  assert.equal(three.time, 1_700_000_000_123, "source time is kept when known");
+  assert.equal(two.stream, "stderr");
+  assert.equal(two.severity, "unknown", "stderr is not a severity");
+  assert.equal(two.source, sourceId("a"));
+  assert.equal(two.sourceName, "proxy");
+  assert.equal(typeof two.receivedAt, "number");
+
+  const shown = await catalogSource("cap-ingest", sourceId("a"));
+  assert.equal(shown.capture.session, session.session);
+});
+
+test("the agent reports what it applied; the catalog shows collecting only after that", async () => {
+  const sources = [source("a", "proxy")];
+  const agent = await host("cap-applied", sources);
+  const session = await startDebug(agent, sources, sourceId("a"));
+  assert.equal((await catalogSource("cap-applied", sourceId("a"))).capture.applied, "pending");
+  await sync(agent.token, inventory(sources, { captures: [{ session: session.session, state: "reading" }] }));
+  assert.equal((await catalogSource("cap-applied", sourceId("a"))).capture.applied, "reading");
+  await sync(agent.token, inventory(sources, { captures: [{ session: session.session, state: "failed", reason: "unsupported" }] }));
+  const failed = (await catalogSource("cap-applied", sourceId("a"))).capture;
+  assert.deepEqual([failed.applied, failed.reason], ["failed", "unsupported"]);
+});
+
+test("Stop now rejects the next upload at once; the session also ends at its deadline without anyone watching", async () => {
+  const sources = [source("a", "proxy"), source("b", "worker")];
+  const agent = await host("cap-stop", sources);
+  const stopped = await startDebug(agent, sources, sourceId("a"));
+  const timed = await startDebug(agent, sources, sourceId("b"), 15);
+
+  const off = await setMode({ system: "cap-stop", source: sourceId("a"), mode: "off" });
+  assert.equal(off.status, 200, JSON.stringify(off.body));
+  const late = await upload(agent.token, { batch: batchId(), session: stopped.session, source: sourceId("a"), dropped: 0, records: [record("after stop")] });
+  assert.equal(late.status, 409);
+  assert.equal((await catalogSource("cap-stop", sourceId("a"))).capture, null);
+
+  const inTime = await upload(agent.token, { batch: batchId(), session: timed.session, source: sourceId("b"), dropped: 0, records: [record("in time")] });
+  assert.equal(inTime.status, 200);
+  await server.advanceClock(15 * MIN + 1000);
+  const expired = await upload(agent.token, { batch: batchId(), session: timed.session, source: sourceId("b"), dropped: 0, records: [record("too late")] });
+  assert.equal(expired.status, 409);
+  assert.equal((await catalogSource("cap-stop", sourceId("b"))).capture, null);
+  assert.deepEqual((await sync(agent.token, inventory(sources))).body.sessions, []);
+  const messages = (await query({ system: "cap-stop", from: 0 })).body.entries.map((e) => e.message);
+  assert.deepEqual(messages, ["in time"]);
+});
+
+test("a changed or withdrawn host grant ends the session, and a new grant starts Off", async () => {
+  const sources = [source("a", "proxy"), source("b", "db")];
+  const agent = await host("cap-regrant", sources);
+  const a = await startDebug(agent, sources, sourceId("a"));
+  const b = await startDebug(agent, sources, sourceId("b"));
+  // The host re-shared proxy (new grant) and narrowed db to list-only.
+  const changed = [source("a", "proxy", "timed", { grant: grantFor("a", 2) }), source("b", "db", "list")];
+  const res = await sync(agent.token, inventory(changed, { revision: 2 }));
+  assert.deepEqual(res.body.sessions, []);
+  for (const [id, s] of [[sourceId("a"), a], [sourceId("b"), b]]) {
+    assert.equal((await catalogSource("cap-regrant", id)).capture, null);
+    const rejected = await upload(agent.token, { batch: batchId(), session: s.session, source: id, dropped: 0, records: [record("x")] });
+    assert.equal(rejected.status, 409);
+  }
+});
+
+test("uploads are agent-only and bound to the agent's own sessions", async () => {
+  const aSources = [source("a", "a-proxy")];
+  const a = await host("cap-cross-a", aSources);
+  const b = await host("cap-cross-b", [source("b", "b-proxy")]);
+  const session = await startDebug(a, aSources, sourceId("a"));
+  const body = { batch: batchId(), session: session.session, source: sourceId("a"), dropped: 0, records: [record("forged")] };
+  assert.equal((await call(base, "/api/logs/batch", { method: "POST", json: body })).status, 401);
+  assert.equal((await call(base, "/api/logs/batch", { method: "POST", auth: BASIC, json: body })).status, 403);
+  assert.equal((await upload(b.token, body)).status, 409, "another system cannot write into this session");
+  assert.equal((await upload(a.token, { ...body, source: sourceId("b") })).status, 409, "a session covers exactly one source");
+  // Agents cannot read stored logs.
+  assert.equal((await call(base, "/api/logs/query", { method: "POST", auth: bearer(a.token), json: { system: "cap-cross-a" } })).status, 401);
+  assert.equal((await call(base, "/api/logs/retained?system=cap-cross-a", { auth: bearer(a.token) })).status, 401);
+  assert.deepEqual((await query({ system: "cap-cross-a" })).body.entries, []);
+});
+
+test("batches are bounded before parsing and records are bounded and validated", async () => {
+  const sources = [source("a", "proxy")];
+  const agent = await host("cap-bounds", sources);
+  const session = await startDebug(agent, sources, sourceId("a"));
+  const base_ = { session: session.session, source: sourceId("a"), dropped: 0 };
+  const huge = await upload(agent.token, JSON.stringify({ ...base_, batch: batchId(), records: [record("x".repeat(70 * 1024))] }));
+  assert.equal(huge.status, 413);
+  const secret = "s3cr3t-in-a-bad-record";
+  const rejected = [
+    ["a message over 8 KiB", [record(`${secret}${"x".repeat(8 * 1024)}`)]],
+    ["an unknown stream", [record(secret, { stream: "stdin" })]],
+    ["an unknown severity", [record(secret, { severity: "loud" })]],
+    ["extra fields", [{ ...record(secret), labels: { a: "b" } }]],
+    ["no records", []],
+  ];
+  for (const [label, records] of rejected) {
+    const res = await upload(agent.token, { ...base_, batch: batchId(), records });
+    assert.equal(res.status, 400, label);
+    assert.ok(!JSON.stringify(res.body).includes(secret), `${label}: the error does not echo the message`);
+  }
+  assert.deepEqual((await query({ system: "cap-bounds" })).body.entries, []);
+});
+
+test("message text is stored with terminal control sequences neutralized", async () => {
+  const sources = [source("a", "proxy")];
+  const agent = await host("cap-escape", sources);
+  const session = await startDebug(agent, sources, sourceId("a"));
+  const res = await upload(agent.token, {
+    batch: batchId(), session: session.session, source: sourceId("a"), dropped: 0,
+    records: [record("\u001b[31mred\u001b[0m <b>bold</b>\u0007\tok\nnext line", { truncated: true })],
+  });
+  assert.equal(res.status, 200);
+  const [entry] = (await query({ system: "cap-escape" })).body.entries;
+  assert.equal(entry.message, "red <b>bold</b>\tok\nnext line");
+  assert.equal(entry.truncated, true);
+});
+
+/** Seeds one source per char with the given records (oldest first) and returns the agent. */
+async function seeded(system, perSource) {
+  const sources = Object.keys(perSource).map((char) => source(char, `svc-${char}`));
+  const agent = await host(system, sources);
+  for (const [char, records] of Object.entries(perSource)) {
+    const session = await startDebug(agent, sources, sourceId(char));
+    const res = await upload(agent.token, { batch: batchId(), session: session.session, source: sourceId(char), dropped: 0, records });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+  }
+  return agent;
+}
+
+test("Browse filters by source, severity, stream and literal text", async () => {
+  await seeded("cap-filter", {
+    a: [
+      record("GET /health 200", { severity: "info" }),
+      record("disk 100% full: retry", { severity: "error", stream: "stderr" }),
+      record("user_name matched", { severity: "warning" }),
+      record("plain line"),
+    ],
+    b: [record("other source error", { severity: "error" })],
+  });
+  const messages = async (filters) => (await query({ system: "cap-filter", ...filters })).body.entries.map((e) => e.message);
+  assert.deepEqual(await messages({ source: sourceId("b") }), ["other source error"]);
+  assert.deepEqual(await messages({ severities: ["error"] }), ["other source error", "disk 100% full: retry"]);
+  assert.deepEqual(await messages({ severities: ["unknown"] }), ["plain line"]);
+  assert.deepEqual(await messages({ streams: ["stderr"] }), ["disk 100% full: retry"]);
+  // Literal, case-insensitive: SQL wildcards and regex syntax are plain text.
+  assert.deepEqual(await messages({ text: "100%" }), ["disk 100% full: retry"]);
+  assert.deepEqual(await messages({ text: "_" }), ["user_name matched"]);
+  assert.deepEqual(await messages({ text: "get /HEALTH" }), ["GET /health 200"]);
+  assert.deepEqual(await messages({ text: ".*" }), []);
+  assert.deepEqual(await messages({ source: sourceId("a"), severities: ["error"], text: "disk" }), ["disk 100% full: retry"]);
+});
+
+test("Browse pages with cursors, follows newer entries and shows surrounding entries", async () => {
+  const records = Array.from({ length: 30 }, (_, i) => record(`entry ${i}`, { severity: i === 12 ? "error" : "info" }));
+  await seeded("cap-page", { a: records, b: [record("neighbour")] });
+  const first = await query({ system: "cap-page", source: sourceId("a"), limit: 10 });
+  assert.deepEqual(first.body.entries.map((e) => e.message), Array.from({ length: 10 }, (_, i) => `entry ${29 - i}`));
+  const second = await query({ system: "cap-page", source: sourceId("a"), limit: 10, before: first.body.older });
+  assert.deepEqual(second.body.entries.map((e) => e.message), Array.from({ length: 10 }, (_, i) => `entry ${19 - i}`));
+  const third = await query({ system: "cap-page", source: sourceId("a"), limit: 10, before: second.body.older });
+  assert.deepEqual(third.body.entries.map((e) => e.message), Array.from({ length: 10 }, (_, i) => `entry ${9 - i}`));
+  assert.equal(third.body.older, null, "no cursor once the oldest entry is shown");
+  assert.equal((await query({ system: "cap-page", source: sourceId("a"), limit: 500 })).body.entries.length, 30, "limit is capped, not rejected");
+
+  // Follow: only entries after the newest one already shown.
+  const newest = first.body.newest;
+  assert.deepEqual((await query({ system: "cap-page", after: newest })).body.entries, []);
+
+  // Surrounding entries keep the source and drop text/severity filters.
+  const [hit] = (await query({ system: "cap-page", severities: ["error"] })).body.entries;
+  assert.equal(hit.message, "entry 12");
+  const around = await query({ system: "cap-page", around: hit.seq });
+  assert.equal(around.status, 200);
+  const shown = around.body.entries.map((e) => e.message);
+  assert.ok(shown.includes("entry 12") && shown.includes("entry 11") && shown.includes("entry 13"), shown.join(","));
+  assert.ok(!shown.includes("neighbour"), "context stays within the entry's source");
+  assert.equal(around.body.focus, hit.seq);
+});
+
+test("Browse shows only the requested time window and never anything older than 24 h", async () => {
+  const agent = await seeded("cap-age", { a: [record("yesterday")] });
+  const sources = [source("a", "svc-a")];
+  const [yesterday] = (await query({ system: "cap-age" })).body.entries;
+  assert.equal(yesterday.message, "yesterday");
+  await server.advanceClock(20 * MIN);
+  assert.deepEqual((await query({ system: "cap-age", from: yesterday.receivedAt + 1 })).body.entries, [], "outside the window");
+  assert.equal((await query({ system: "cap-age", to: yesterday.receivedAt })).body.entries.length, 1);
+  await server.advanceClock(24 * 60 * MIN);
+  const fresh = await startDebug(agent, sources, sourceId("a"));
+  await upload(agent.token, { batch: batchId(), session: fresh.session, source: sourceId("a"), dropped: 0, records: [record("today")] });
+  assert.deepEqual((await query({ system: "cap-age", from: 0 })).body.entries.map((e) => e.message), ["today"]);
+  const retained = await call(base, "/api/logs/retained?system=cap-age", { auth: BASIC });
+  assert.equal(retained.status, 200);
+  assert.deepEqual(retained.body.sources.map((s) => [s.source, s.name, s.entries]), [[sourceId("a"), "svc-a", 1]]);
+});
+
+test("captured logs survive a server restart", async () => {
+  await seeded("cap-restart", { a: [record("before restart")] });
+  await server.stop({ keepData: true });
+  server = await startServer({ dataDir: server.dataDir });
+  base = server.base;
+  assert.deepEqual((await query({ system: "cap-restart", from: 0 })).body.entries.map((e) => e.message), ["before restart"]);
+});
+
+test("log traffic never refreshes metric freshness, and agents without log support keep their catalog entry", async () => {
+  const sources = [source("a", "proxy")];
+  const agent = await seeded("cap-fresh", { a: [record("x")] });
+  await sync(agent.token, inventory(sources, { captures: [] }));
+  const agents = await call(base, "/api/agents", { auth: BASIC });
+  assert.equal(agents.body.find((a) => a.system === "cap-fresh").lastSeenAt, null);
+
+  // An agent from before capture existed: list-only sources, no grant, no captures field.
+  const old = await enrollAgent(base, "cap-old");
+  const res = await sync(old.token, { revision: 1, coverage: { docker: { status: "ok" } }, sources: [{ id: sourceId("c"), kind: "docker", name: "old", state: "running", access: "list" }] });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body.sessions, []);
+});
+
+test("deleting a system erases its captured logs", async () => {
+  await seeded("cap-delete", { a: [record("to be deleted")] });
+  assert.equal((await call(base, "/api/systems/cap-delete", { method: "DELETE", auth: BASIC })).status, 200);
+  assert.deepEqual((await query({ system: "cap-delete", from: 0 })).body.entries, []);
+});
