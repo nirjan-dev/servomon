@@ -141,3 +141,47 @@ test("removing an agent stops its syncs and hides its old inventory; deleting th
   assert.deepEqual(systemIn(await catalog(), "cat-gone"), { system: "cat-gone", syncedAt: null, coverage: null, sources: [] });
   assert.ok(reenrolled.token);
 });
+
+test("an agent syncs systemd unit and kernel journal sources alongside Docker, rejecting templates", async () => {
+  const machine = "11223344556677889900aabbccddeeff";
+  const agent = await enrollAgent(base, "cat-journal");
+  const unit = {
+    id: `journal:${machine}/backup.service`,
+    kind: "journal",
+    name: "backup.service",
+    state: "inactive",
+    access: "capture",
+    grant: "grant-backup-0001",
+  };
+  const kernel = {
+    id: `journal:${machine}/kernel`,
+    kind: "journal",
+    name: "kernel",
+    state: "active",
+    access: "timed",
+    grant: "grant-kernel-0001",
+  };
+  const res = await sync(agent.token, {
+    revision: 1,
+    coverage: { docker: { status: "unavailable", reason: "denied" }, journal: { status: "ok" } },
+    sources: [unit, kernel],
+  });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  const entry = systemIn(await catalog(), "cat-journal");
+  assert.deepEqual(entry.coverage, { docker: { status: "unavailable", reason: "denied" }, journal: { status: "ok" } });
+  assert.deepEqual(
+    entry.sources.map((s) => [s.id, s.kind, s.name, s.state, s.access, s.debugMinutes]),
+    [
+      [unit.id, "journal", "backup.service", "inactive", "capture", [15, 60, 240]],
+      [kernel.id, "journal", "kernel", "active", "timed", [15, 60]],
+    ],
+  );
+
+  // Uninstantiated templates are not instances.
+  const template = await sync(agent.token, {
+    revision: 2,
+    coverage: { docker: { status: "ok" }, journal: { status: "ok" } },
+    sources: [{ ...unit, id: `journal:${machine}/getty@.service`, name: "getty@.service", access: "list", grant: undefined }],
+  });
+  assert.equal(template.status, 400);
+});

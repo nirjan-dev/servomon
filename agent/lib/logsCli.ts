@@ -17,7 +17,7 @@ import {
   readPolicy,
   readSyncState,
   type Scan,
-  scanDocker,
+  scanAll,
 } from "./logSources.ts";
 
 export type LogsCommand =
@@ -110,13 +110,20 @@ function coverageLine(coverage: KindCoverage, count: number): string {
   return `Docker inventory unavailable: ${coverage.detail}.${hint}`;
 }
 
+function journalCoverageLine(coverage: KindCoverage, count: number): string {
+  if (coverage.status === "ok") {
+    return `Journal: ${count} source${count === 1 ? "" : "s"} visible to ${Deno.env.get("USER") ?? `uid ${Deno.uid()}`}.`;
+  }
+  return `Journal inventory unavailable: ${coverage.detail}.`;
+}
+
 type Context = { dir: string; socket: string; serverUrl: string | null; enrolled: boolean };
 
 async function context(): Promise<Context> {
   const dir = agentDir();
   const env = await readAgentEnv(dir);
   // Use the engine and server the installed agent is configured for, unless overridden here.
-  for (const key of ["DOCKER_SOCKET", "DOCKER_HOST"]) {
+  for (const key of ["DOCKER_SOCKET", "DOCKER_HOST", "SERVOMON_MACHINE_ID_FILE"]) {
     if (!Deno.env.get(key) && env[key]) Deno.env.set(key, env[key]);
   }
   return {
@@ -128,17 +135,16 @@ async function context(): Promise<Context> {
 }
 
 async function scan(ctx: Context): Promise<number> {
-  const [found, policy]: [Scan, Policy] = await Promise.all([scanDocker(ctx.socket), readPolicy(ctx.dir)]);
-  console.log(coverageLine(found.docker, found.sources.length));
+  const [found, policy]: [Scan, Policy] = await Promise.all([scanAll(ctx.socket), readPolicy(ctx.dir)]);
+  console.log(coverageLine(found.docker, found.sources.filter((s) => s.kind === "docker").length));
+  console.log(journalCoverageLine(found.journal, found.sources.filter((s) => s.kind === "journal").length));
   const rows = found.sources.map((s) => [s.name, s.kind, s.state, EXPOSURE_LABEL[exposureOf(policy, s.id)], s.id]);
-  // Listed sources the engine no longer reports stay visible, so they can be removed.
-  if (found.docker.status === "ok") {
-    const seen = new Set(found.sources.map((s) => s.id));
-    for (const [id, entry] of Object.entries(policy.sources)) {
-      if (entry.exposure !== "hidden" && !seen.has(id)) {
-        rows.push([entry.name, entry.kind, "missing", EXPOSURE_LABEL[entry.exposure], id]);
-      }
-    }
+  // Listed sources the engine/host no longer reports stay visible, so they can be removed.
+  const seen = new Set(found.sources.map((s) => s.id));
+  for (const [id, entry] of Object.entries(policy.sources)) {
+    if (entry.exposure === "hidden" || seen.has(id)) continue;
+    const kindCov = entry.kind === "journal" ? found.journal : found.docker;
+    if (kindCov.status === "ok") rows.push([entry.name, entry.kind, "missing", EXPOSURE_LABEL[entry.exposure], id]);
   }
   if (rows.length) console.log(`\n${table([["Name", "Kind", "State", "Exposure", "Source ID"], ...rows])}\n`);
   console.log("Local scan only: nothing was shared or uploaded.");
@@ -182,7 +188,7 @@ function printPreview(ctx: Context, policy: Policy, changes: ExposureChange[]): 
 
 async function apply(ctx: Context, policy: Policy, changes: ExposureChange[]): Promise<number> {
   try {
-    const applied = await applyChanges(ctx.dir, policy.revision, changes, () => scanDocker(ctx.socket));
+    const applied = await applyChanges(ctx.dir, policy.revision, changes, () => scanAll(ctx.socket));
     console.log(`Applied locally (revision ${applied.revision}). The running agent syncs it to the dashboard.`);
     return 0;
   } catch (error) {
@@ -212,10 +218,12 @@ async function foreignUser(ctx: Context): Promise<string | null> {
 async function share(ctx: Context, ids: string[], to: Exposure): Promise<number> {
   const denied = await foreignUser(ctx);
   if (denied) return reject(denied);
-  const [found, policy] = await Promise.all([scanDocker(ctx.socket), readPolicy(ctx.dir)]);
-  if (found.docker.status !== "ok") return reject(coverageLine(found.docker, 0));
+  const [found, policy] = await Promise.all([scanAll(ctx.socket), readPolicy(ctx.dir)]);
   const unknown = ids.filter((id) => !found.sources.some((s) => s.id === id));
   if (unknown.length) {
+    if (unknown.some((id) => id.startsWith("docker:")) && found.docker.status !== "ok") return reject(coverageLine(found.docker, 0));
+    if (unknown.some((id) => id.startsWith("journal:")) && found.journal.status !== "ok") return reject(journalCoverageLine(found.journal, 0));
+    if (found.docker.status !== "ok" && found.journal.status !== "ok") return reject(coverageLine(found.docker, 0));
     return reject(`Not a source on this host: ${unknown.join(", ")}\nUse the exact Source ID from: servomon-agent logs scan`);
   }
   const changes = ids
@@ -285,13 +293,15 @@ async function manage(ctx: Context): Promise<number> {
   }
   const denied = await foreignUser(ctx);
   if (denied) return reject(denied);
-  const [found, policy] = await Promise.all([scanDocker(ctx.socket), readPolicy(ctx.dir)]);
-  console.log(coverageLine(found.docker, found.sources.length));
+  const [found, policy] = await Promise.all([scanAll(ctx.socket), readPolicy(ctx.dir)]);
+  console.log(coverageLine(found.docker, found.sources.filter((s) => s.kind === "docker").length));
+  console.log(journalCoverageLine(found.journal, found.sources.filter((s) => s.kind === "journal").length));
   // Sources this host already exposes stay manageable when the engine no longer reports them.
   const rows: Candidate[] = [...found.sources];
   for (const [id, entry] of Object.entries(policy.sources)) {
     if (entry.exposure !== "hidden" && !rows.some((r) => r.id === id)) {
-      rows.push({ id, ...entry, state: found.docker.status === "ok" ? "missing" : "unknown" });
+      const kindCov = entry.kind === "journal" ? found.journal : found.docker;
+      rows.push({ id, ...entry, state: kindCov.status === "ok" ? "missing" : "unknown" });
     }
   }
   if (!rows.length) {

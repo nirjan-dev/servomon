@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { authenticate } from "../../utils/auth";
-import { ALLOW_ALWAYS, currentSource, DEBUG_MINUTES, DOCKER_SOURCE_ID } from "../../utils/logSources";
+import { ALLOW_ALWAYS, currentSource, DEBUG_MINUTES, SOURCE_ID } from "../../utils/logSources";
 import { logStore } from "../../utils/logStore";
 
 // Operator-only (middleware, CSRF-checked): sets a source's capture mode.
@@ -9,7 +9,7 @@ import { logStore } from "../../utils/logStore";
 // once (the server rejects the session's later uploads). The deadline is
 // enforced by the server and the agent, so no browser needs to stay open.
 const SYSTEM = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-const target = { system: z.string().max(128).regex(SYSTEM), source: z.string().regex(DOCKER_SOURCE_ID) };
+const target = { system: z.string().max(128).regex(SYSTEM), source: z.string().regex(SOURCE_ID) };
 const bodySchema = z.discriminatedUnion("mode", [
   z.object({ ...target, mode: z.literal("debug"), minutes: z.union([z.literal(15), z.literal(60), z.literal(240)]) }).strict(),
   z.object({ ...target, mode: z.literal("always") }).strict(),

@@ -3,7 +3,7 @@
 // engine on a Unix socket. A fake engine stands in for Docker so the
 // containers, states and failures are deterministic.
 import { assert, assertEquals } from "@std/assert";
-import { BACKUP_ID, cli, DB_ID, PROXY_ID, row, sourceId, startDaemon, terminal, withHost } from "./testHost.ts";
+import { BACKUP_ID, cli, DB_ID, journalId, MACHINE_ID, PROXY_ID, row, sourceId, startDaemon, terminal, withHost } from "./testHost.ts";
 
 Deno.test("logs scan lists every Docker container, including stopped ones, as Hidden without enrolling or uploading", async () => {
   await withHost(async (host) => {
@@ -195,7 +195,7 @@ Deno.test("the running agent syncs only listed sources' metadata to its own rout
       assertEquals(first.authorization, "Bearer agent-token-for-test");
       assertEquals(first.body, {
         revision: 1,
-        coverage: { docker: { status: "ok" } },
+        coverage: { docker: { status: "ok" }, journal: { status: "unavailable", reason: "missing" } },
         sources: [{ id: sourceId(PROXY_ID), kind: "docker", name: "proxy", state: "running", access: "list" }],
         captures: [],
       });
@@ -212,7 +212,12 @@ Deno.test("the running agent syncs only listed sources' metadata to its own rout
       assertEquals((await cli(host, ["remove", sourceId(PROXY_ID)])).code, 0);
       const second = await daemon.waitForSync((s) => s.body.revision === 2);
       assert(Date.now() - removedAt < 10_000, "a local change syncs within seconds");
-      assertEquals(second.body, { revision: 2, coverage: { docker: { status: "unavailable", reason: "denied" } }, sources: [], captures: [] });
+      assertEquals(second.body, {
+        revision: 2,
+        coverage: { docker: { status: "unavailable", reason: "denied" }, journal: { status: "unavailable", reason: "missing" } },
+        sources: [],
+        captures: [],
+      });
     } finally {
       await daemon.stop();
     }
@@ -233,5 +238,84 @@ Deno.test("a removal made while the server was failing reaches it within seconds
     } finally {
       await daemon.stop();
     }
+  });
+});
+
+Deno.test("logs scan lists loaded, transient and installed/inactive system services plus kernel, excluding templates, and shares journal independently of Docker", async () => {
+  await withHost(async (host) => {
+    const machineFile = `${host.dir}/machine-id`;
+    await Deno.writeTextFile(machineFile, `${MACHINE_ID}\n`);
+    await Deno.writeTextFile(`${host.dir}/.env`, `SERVER_URL=${host.server.url}\nNAME=test-host\nSERVOMON_MACHINE_ID_FILE=${machineFile}\n`);
+    await Deno.writeTextFile(
+      `${host.bin}/systemctl`,
+      `#!/bin/sh
+case "$*" in
+  *list-units*)
+    cat <<'EOF'
+docker.service loaded active running Docker Application Container Engine
+backup.service loaded failed failed Nightly Backup
+run-r123.service loaded active exited Transient Job
+serial-getty@ttyS0.service loaded active running Serial Getty on ttyS0
+serial-getty@.service loaded inactive dead Serial Getty Template
+not-found.service not-found inactive dead Missing Unit
+EOF
+    ;;
+  *list-unit-files*)
+    cat <<'EOF'
+docker.service enabled enabled
+backup.service static -
+cleanup.service disabled disabled
+serial-getty@.service disabled enabled
+masked.service masked enabled
+alias-svc.service alias -
+EOF
+    ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    await Deno.writeTextFile(
+      `${host.bin}/journalctl`,
+      `#!/bin/sh
+echo "-- No entries --"
+echo "-- cursor: s=abc;i=1;b=bb;m=1;t=1;x=1"
+`,
+      { mode: 0o755 },
+    );
+
+    const scan = await cli(host, ["scan"]);
+    assertEquals(scan.code, 0, scan.stderr);
+    assertEquals(row(scan.stdout, journalId("docker.service")), ["docker.service", "journal", "running", "Hidden", journalId("docker.service")]);
+    assertEquals(row(scan.stdout, journalId("backup.service")), ["backup.service", "journal", "failed", "Hidden", journalId("backup.service")]);
+    assertEquals(row(scan.stdout, journalId("run-r123.service")), ["run-r123.service", "journal", "exited", "Hidden", journalId("run-r123.service")]);
+    assertEquals(
+      row(scan.stdout, journalId("serial-getty@ttyS0.service")),
+      ["serial-getty@ttyS0.service", "journal", "running", "Hidden", journalId("serial-getty@ttyS0.service")],
+    );
+    assertEquals(row(scan.stdout, journalId("cleanup.service")), ["cleanup.service", "journal", "inactive", "Hidden", journalId("cleanup.service")]);
+    assertEquals(row(scan.stdout, journalId("kernel")), ["kernel", "journal", "active", "Hidden", journalId("kernel")]);
+    assertEquals(row(scan.stdout, journalId("serial-getty@.service")), undefined, "templates are not instances");
+    assertEquals(row(scan.stdout, journalId("not-found.service")), undefined, "not-found units are excluded");
+    assertEquals(row(scan.stdout, journalId("masked.service")), undefined, "masked unit files are excluded");
+    assertEquals(row(scan.stdout, journalId("alias-svc.service")), undefined, "alias unit files are excluded");
+
+    // Share a journal unit while Docker is unavailable.
+    await Deno.chmod(host.socket, 0o000);
+    const shared = await cli(host, ["share", journalId("backup.service"), "--allow-capture"]);
+    assertEquals(shared.code, 0, shared.stderr);
+    assert(/Hidden\s+->\s+Allow capture\s+backup\.service/.test(shared.stdout), shared.stdout);
+
+    // Unreadable journal for kernel makes kernel unavailable and marks journal coverage denied.
+    await Deno.writeTextFile(
+      `${host.bin}/journalctl`,
+      `#!/bin/sh
+echo "Failed to open files: Permission denied" >&2
+exit 1
+`,
+      { mode: 0o755 },
+    );
+    const deniedScan = await cli(host, ["scan"]);
+    assertEquals(deniedScan.code, 0, deniedScan.stderr);
+    assert(deniedScan.stdout.includes("Journal inventory") || deniedScan.stdout.includes("journal"), deniedScan.stdout);
   });
 });

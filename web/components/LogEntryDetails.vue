@@ -8,16 +8,53 @@ const props = defineProps<{ entry: LogEntry; surroundingAction?: boolean }>();
 const emit = defineEmits<{ surrounding: [] }>();
 
 const format = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
-const STREAM_LABEL = { stdout: "stdout", stderr: "stderr", tty: "TTY (stdout and stderr combined)" } as const;
+const STREAM_LABEL = {
+  stdout: "stdout",
+  stderr: "stderr",
+  tty: "TTY (stdout and stderr combined)",
+  journal: "System journal",
+  kernel: "Kernel",
+} as const;
 
-const details = computed<[string, string][]>(() => [
-  ["Source", props.entry.sourceName ?? "—"],
-  ["Container ID", containerIdOf(props.entry.source)],
-  ["Stream", STREAM_LABEL[props.entry.stream]],
-  ["Severity", props.entry.severity === "unknown" ? "Unknown (no structured level)" : props.entry.severity],
-  ["Source time", props.entry.time === null ? "Not reported" : format.format(props.entry.time)],
-  ["Received", format.format(props.entry.receivedAt)],
-]);
+const PRIORITY_LABEL: Record<number, string> = {
+  0: "0 (emergency)",
+  1: "1 (alert)",
+  2: "2 (critical)",
+  3: "3 (error)",
+  4: "4 (warning)",
+  5: "5 (notice)",
+  6: "6 (info)",
+  7: "7 (debug)",
+};
+
+const details = computed<[string, string][]>(() => {
+  const e = props.entry;
+  const isJournal = e.source.startsWith("journal:") || e.stream === "journal" || e.stream === "kernel";
+  if (isJournal) {
+    const unit = e.meta?.unit ?? containerIdOf(e.source);
+    const boot = e.meta?.boot ?? "Not reported";
+    const p = e.meta?.priority;
+    const priority = typeof p === "number" && Object.hasOwn(PRIORITY_LABEL, p) ? PRIORITY_LABEL[p]! : "Unknown";
+    return [
+      ["Source", e.sourceName ?? unit],
+      ["Unit", unit],
+      ["Boot ID", boot],
+      ["Priority", priority],
+      ["Stream", STREAM_LABEL[e.stream]],
+      ["Severity", e.severity === "unknown" ? "Unknown" : e.severity],
+      ["Source time", e.time === null ? "Not reported" : format.format(e.time)],
+      ["Received", format.format(e.receivedAt)],
+    ];
+  }
+  return [
+    ["Source", e.sourceName ?? "—"],
+    ["Container ID", containerIdOf(e.source)],
+    ["Stream", STREAM_LABEL[e.stream]],
+    ["Severity", e.severity === "unknown" ? "Unknown (no structured level)" : e.severity],
+    ["Source time", e.time === null ? "Not reported" : format.format(e.time)],
+    ["Received", format.format(e.receivedAt)],
+  ];
+});
 </script>
 
 <template>

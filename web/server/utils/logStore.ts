@@ -39,8 +39,15 @@ export type CoverageGap = {
   reason: "lease" | "cursor" | "reset" | string;
 };
 
-export type LogStream = "stdout" | "stderr" | "tty";
+export type LogStream = "stdout" | "stderr" | "tty" | "journal" | "kernel";
 export type LogSeverity = "emergency" | "alert" | "critical" | "error" | "warning" | "notice" | "info" | "debug" | "unknown";
+
+export type LogRecordMeta = {
+  unit: string | null;
+  boot: string | null;
+  priority: number | null;
+  messageId?: string | null;
+};
 
 export type IngestRecord = {
   time: number | null;
@@ -49,6 +56,7 @@ export type IngestRecord = {
   message: string;
   truncated: boolean;
   bytes: number;
+  meta?: LogRecordMeta | null;
 };
 
 export type LogEntry = {
@@ -60,6 +68,7 @@ export type LogEntry = {
   severity: LogSeverity;
   message: string;
   truncated: boolean;
+  meta?: LogRecordMeta | null;
 };
 
 export type QueryArgs = {
@@ -165,7 +174,7 @@ export const logStore = {
     session: string;
     source: string;
     dropped: number;
-    gap?: boolean | string;
+    gap?: string | null;
     records: IngestRecord[];
   }) => request<{ status: "accepted" | "duplicate" | "inactive"; accepted: number }>("ingest", args),
   query: (args: QueryArgs & { scanLimit: number; maxBytes: number }) =>

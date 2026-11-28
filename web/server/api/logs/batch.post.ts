@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { getAgent } from "../../utils/agentStore";
 import type { AgentPrincipal } from "../../utils/auth";
-import { DOCKER_SOURCE_ID } from "../../utils/logSources";
+import { SOURCE_ID } from "../../utils/logSources";
 import { LogStoreBusy, logStore } from "../../utils/logStore";
 
 // Agent-only (middleware): one bounded batch of records captured for an
@@ -14,13 +14,27 @@ const MAX_MESSAGE_BYTES = 8 * 1024;
 
 const SEVERITIES = ["emergency", "alert", "critical", "error", "warning", "notice", "info", "debug", "unknown"] as const;
 
+const PRINTABLE = /^[^\u0000-\u001f\u007f-\u009f]+$/;
+const BOOT_ID = /^[0-9a-f]{32}$/;
+const MESSAGE_ID = /^[0-9a-f]{32}$/;
+
+const metaSchema = z
+  .object({
+    unit: z.string().min(1).max(128).regex(PRINTABLE).nullable(),
+    boot: z.string().regex(BOOT_ID).nullable(),
+    priority: z.number().int().min(0).max(7).nullable(),
+    messageId: z.string().regex(MESSAGE_ID).nullable().optional(),
+  })
+  .strict();
+
 const recordSchema = z
   .object({
     time: z.number().int().nonnegative().nullable(),
-    stream: z.enum(["stdout", "stderr", "tty"]),
+    stream: z.enum(["stdout", "stderr", "tty", "journal", "kernel"]),
     severity: z.enum(SEVERITIES),
     message: z.string().refine((m) => Buffer.byteLength(m) <= MAX_MESSAGE_BYTES),
     truncated: z.boolean(),
+    meta: metaSchema.optional(),
   })
   .strict();
 
@@ -28,7 +42,7 @@ const batchSchema = z
   .object({
     batch: z.string().uuid(),
     session: z.string().uuid(),
-    source: z.string().regex(DOCKER_SOURCE_ID),
+    source: z.string().regex(SOURCE_ID),
     /** Records the agent had to drop before this batch (queue full). */
     dropped: z.number().int().nonnegative().max(1e9),
     /** Known or unverifiable gap before this batch (expired lease, rotated/expired cursor). */
@@ -65,7 +79,8 @@ export default defineEventHandler(async (event) => {
   });
   let result;
   try {
-    result = await logStore.ingest({ ...parsed.data, agentId: agent.agentId, records });
+    const gap = parsed.data.gap === true ? "cursor" : parsed.data.gap || null;
+    result = await logStore.ingest({ ...parsed.data, gap, agentId: agent.agentId, records });
   } catch (error) {
     if (error instanceof LogStoreBusy) throw createError({ statusCode: 503, statusMessage: "Log store busy" });
     throw error;

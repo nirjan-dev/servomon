@@ -11,6 +11,7 @@ export const ENGINE_ID = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
 export const PROXY_ID = "a".repeat(64);
 export const BACKUP_ID = "b".repeat(64);
 export const DB_ID = "c".repeat(64);
+export const MACHINE_ID = "11223344556677889900aabbccddeeff";
 
 export type FakeContainer = {
   Id: string;
@@ -31,6 +32,7 @@ export const CONTAINERS: FakeContainer[] = [
 ];
 
 export const sourceId = (containerId: string) => `docker:${ENGINE_ID}/${containerId}`;
+export const journalId = (target: string, machine = MACHINE_ID) => `journal:${machine}/${target}`;
 
 /** Engine timestamp text for nanoseconds since the epoch. */
 export function engineTime(ns: bigint): string {
@@ -216,6 +218,9 @@ export async function withHost(run: (host: Host) => Promise<void>) {
   const server = connectionCounter();
   // Any sudo attempt leaves a marker instead of prompting.
   await Deno.writeTextFile(`${bin}/sudo`, `#!/bin/sh\ntouch '${root}/sudo-was-called'\nexit 1\n`, { mode: 0o755 });
+  // Default host has no readable systemd/journal unless a test installs fake systemctl/journalctl.
+  await Deno.writeTextFile(`${bin}/systemctl`, `#!/bin/sh\necho "System has not been booted with systemd as init system" >&2\nexit 1\n`, { mode: 0o755 });
+  await Deno.writeTextFile(`${bin}/journalctl`, `#!/bin/sh\necho "No journal files were found." >&2\nexit 1\n`, { mode: 0o755 });
   await Deno.writeTextFile(`${dir}/.env`, `SERVER_URL=${server.url}\nNAME=test-host\n`);
   try {
     await run({ dir, socket, bin, engine, server });
@@ -314,7 +319,7 @@ export function terminal(host: Host, args: string[]): Terminal {
 export type SyncBody = {
   revision: number;
   coverage: unknown;
-  sources: { id: string; access: string; grant?: string }[];
+  sources: { id: string; kind?: string; name?: string; state?: string; access: string; grant?: string }[];
   captures: { session: string; state: string; reason?: string }[];
 };
 export type SyncRequest = { authorization: string | null; body: SyncBody };
@@ -327,8 +332,15 @@ export type CaptureSession = {
   until: number | null;
   leaseUntil?: number;
 };
-export type BatchRecord = { time: number | null; stream: string; severity: string; message: string; truncated: boolean };
-export type BatchBody = { batch: string; session: string; source: string; dropped: number; gap?: string | boolean; records: BatchRecord[] };
+export type BatchRecord = {
+  time: number | null;
+  stream: string;
+  severity: string;
+  message: string;
+  truncated: boolean;
+  meta?: { unit?: string | null; boot?: string | null; priority?: number | null; messageId?: string | null };
+};
+export type BatchBody = { batch: string; session: string; source: string; dropped: number; gap?: string; records: BatchRecord[] };
 
 export type DaemonOptions = {
   /** The first N inventory syncs fail with 503, like a server restart. */

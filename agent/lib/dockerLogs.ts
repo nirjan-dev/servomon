@@ -11,7 +11,7 @@
 
 import { EngineError } from "./dockerEngine.ts";
 
-export type LogStreamName = "stdout" | "stderr" | "tty";
+export type LogStreamName = "stdout" | "stderr" | "tty" | "journal" | "kernel";
 
 export type DockerLogLine = {
   /** Engine timestamp in nanoseconds since the epoch; null if the line had none. */

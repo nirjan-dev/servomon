@@ -484,3 +484,102 @@ test("deleting a system erases its captured logs", async () => {
   assert.equal((await call(base, "/api/systems/cap-delete", { method: "DELETE", auth: BASIC })).status, 200);
   assert.deepEqual((await query({ system: "cap-delete", from: 0 })).body.entries, []);
 });
+
+test("journal Always and Debug return record details and surface cursor gaps without inheriting replacements", async () => {
+  const machine = "11223344556677889900aabbccddeeff";
+  const unitId = `journal:${machine}/backup.service`;
+  const kernelId = `journal:${machine}/kernel`;
+  const sources = [
+    { id: unitId, kind: "journal", name: "backup.service", state: "active", access: "capture", grant: "grant-unit-0001" },
+    { id: kernelId, kind: "journal", name: "kernel", state: "active", access: "timed", grant: "grant-kern-0001" },
+  ];
+  const agent = await enrollAgent(base, "cap-journal");
+  assert.equal((await sync(agent.token, { revision: 1, coverage: { docker: { status: "ok" }, journal: { status: "ok" } }, sources })).status, 200);
+
+  // Timed-only kernel rejects 4 h; allow-capture unit accepts 4 h Debug.
+  assert.equal((await setMode({ system: "cap-journal", source: kernelId, mode: "debug", minutes: 240 })).status, 403);
+  const debug = await startDebug(agent, sources, unitId, 240);
+  assert.equal(debug.until - debug.startedAt, 240 * MIN);
+  assert.equal((await setMode({ system: agent.system, source: unitId, mode: "off" })).status, 200);
+  assert.equal((await setMode({ system: agent.system, source: kernelId, mode: "always" })).status, 403);
+  assert.equal((await setMode({ system: agent.system, source: unitId, mode: "always" })).status, 200);
+  const kernelSession = await startDebug(agent, sources, kernelId, 60);
+  const journalSync = await sync(agent.token, inventory(sources));
+  const unitSession = journalSync.body.sessions.find((s) => s.source === unitId);
+  assert.equal(unitSession.mode, "always");
+  assert.equal(unitSession.until, null);
+  assert.equal(unitSession.leaseUntil, journalSync.body.syncedAt + MIN);
+
+  const boot = "aa11bb22cc33dd44ee55ff6677889900";
+  const unitBatch = await upload(agent.token, {
+    batch: batchId(),
+    session: unitSession.session,
+    source: unitId,
+    dropped: 0,
+    gap: "cursor",
+    records: [
+      record("Backup failed: target is read-only", {
+        stream: "journal",
+        severity: "critical",
+        time: 1_700_000_008_000,
+        meta: { unit: "backup.service", boot, priority: 2 },
+      }),
+      record("Legacy line without priority", {
+        stream: "journal",
+        severity: "unknown",
+        time: 1_700_000_009_000,
+        meta: { unit: "backup.service", boot, priority: null },
+      }),
+    ],
+  });
+  assert.equal(unitBatch.status, 200, JSON.stringify(unitBatch.body));
+
+  const kernelBatch = await upload(agent.token, {
+    batch: batchId(),
+    session: kernelSession.session,
+    source: kernelId,
+    dropped: 0,
+    records: [
+      record("EXT4-fs warning (device sda1)", {
+        stream: "kernel",
+        severity: "warning",
+        time: 1_700_000_010_000,
+        meta: { unit: "kernel", boot, priority: 4 },
+      }),
+    ],
+  });
+  assert.equal(kernelBatch.status, 200, JSON.stringify(kernelBatch.body));
+
+  const unitPage = await query({ system: "cap-journal", source: unitId });
+  assert.equal(unitPage.status, 200);
+  assert.deepEqual(
+    unitPage.body.entries.map((e) => [e.message, e.stream, e.severity, e.meta]),
+    [
+      ["Legacy line without priority", "journal", "unknown", { unit: "backup.service", boot, priority: null }],
+      ["Backup failed: target is read-only", "journal", "critical", { unit: "backup.service", boot, priority: 2 }],
+    ],
+  );
+
+  const kernelPage = await query({ system: "cap-journal", source: kernelId, streams: ["kernel"] });
+  assert.equal(kernelPage.status, 200);
+  assert.deepEqual(
+    kernelPage.body.entries.map((e) => [e.message, e.stream, e.severity, e.meta]),
+    [["EXT4-fs warning (device sda1)", "kernel", "warning", { unit: "kernel", boot, priority: 4 }]],
+  );
+
+  const unitCatalog = await catalogSource(agent.system, unitId);
+  assert.equal(unitCatalog.retainedEntries, 2);
+  assert.deepEqual(unitCatalog.gaps.map(({ reason }) => reason), ["cursor"]);
+
+  const otherHostUnit = { ...sources[0], id: `journal:${"f".repeat(32)}/backup.service`, access: "list", grant: undefined };
+  const missingUnit = { ...sources[0], state: "missing" };
+  const dockerWithSameName = source("d", "backup.service", "list");
+  const rejectedReplacement = await sync(agent.token, inventory([{ ...missingUnit, replacedBy: dockerWithSameName.id }]));
+  assert.equal(rejectedReplacement.status, 400);
+  const afterMove = await sync(agent.token, inventory([missingUnit, sources[1], otherHostUnit, dockerWithSameName]));
+  assert.deepEqual(afterMove.body.sessions.map(({ source }) => source), [kernelId]);
+  const oldUnit = await catalogSource(agent.system, unitId);
+  assert.equal(oldUnit.lastCapture.endReason, "missing");
+  assert.equal(oldUnit.replacedBy, null);
+  assert.equal((await catalogSource(agent.system, otherHostUnit.id)).capture, null);
+});

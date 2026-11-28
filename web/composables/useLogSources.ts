@@ -5,11 +5,12 @@ import { onMounted, onUnmounted } from "vue";
 // dashboard requested for each. Hidden sources never reach the server, so
 // they never appear here.
 
-export type LogSourceKind = "docker";
+export type LogSourceKind = "docker" | "journal";
 /** Host exposure granted by the host owner. */
 export type LogSourceAccess = "list" | "timed" | "capture";
 export type LogSourceState =
   | "created" | "running" | "paused" | "restarting" | "removing" | "exited" | "dead"
+  | "active" | "inactive" | "failed" | "activating" | "deactivating" | "reloading"
   | "missing" | "unknown";
 
 /** A requested capture; `applied` is what the host last reported doing about it. */
@@ -67,6 +68,7 @@ export type LogSource = {
 };
 export type SourceCoverage = {
   docker: { status: "ok" } | { status: "unavailable"; reason: "denied" | "missing" | "error" };
+  journal?: { status: "ok" } | { status: "unavailable"; reason: "denied" | "missing" | "error" };
 };
 
 export type LogCatalogSystem = {
@@ -82,7 +84,7 @@ export const ACCESS_LABEL: Record<LogSourceAccess, string> = {
   timed: "Timed only",
   capture: "Allow capture",
 };
-export const KIND_LABEL: Record<LogSourceKind, string> = { docker: "Docker" };
+export const KIND_LABEL: Record<LogSourceKind, string> = { docker: "Docker", journal: "Journal" };
 
 /** The full container ID inside a Docker source ID. */
 export function containerIdOf(sourceId: string): string {

@@ -18,7 +18,9 @@ servomon-agent logs status                             # what this host shares, 
 
 `logs scan` lists every Docker container the invoking user can see, running or stopped, with its exposure on this host. Each source has an exact ID, `docker:<engine-id>/<full-container-id>`. Names are for reading only: a container recreated under the same name is a new source and starts **Hidden**.
 
-If the user can't read the Docker socket, the scan says **Docker inventory unavailable** instead of showing an empty list. It never asks for elevated access.
+On systemd hosts, the scan also lists concrete service units and, when readable, the kernel journal. Journal IDs are `journal:<machine-id>/<unit.service>` and `journal:<machine-id>/kernel`; service names alone never identify a source. Unit templates are not selectable, but concrete instances are. Docker and journal availability are reported separately; Docker is not required to share journal sources.
+
+If the user can't read the Docker socket, the scan reports **Docker inventory unavailable** instead of showing an empty list. System journal capture requires the agent service user to have read access to that journal. Neither the scan nor capture asks for elevated access.
 
 ## Exposure levels
 
@@ -26,7 +28,7 @@ If the user can't read the Docker socket, the scan says **Docker inventory unava
 |---|---|
 | **Hidden** (default) | Servomon doesn't know the source exists. |
 | **List only** | The dashboard lists the source's name, kind and state under **Logs › Sources**. Log contents are not read or uploaded. Every operator of the server can see listed sources. |
-| **Timed only** (`--timed-only`) | Listed, and operators may capture the container's output in Debug sessions of at most 1 hour each. |
+| **Timed only** (`--timed-only`) | Listed, and operators may capture the source's output in Debug sessions of at most 1 hour each. |
 | **Allow capture** (`--allow-capture`) | Listed, and operators may capture its output in Debug sessions of 15 minutes, 1 hour or 4 hours, or continuously with **Always**. |
 
 Capture permission never starts capture: a newly granted source is **Off** until an operator starts a session. Every change of exposure creates a new grant, so a source shared again starts Off and never resumes an earlier session. Captured output is kept on the server for up to 24 hours, and every operator of the server can read it.
@@ -46,20 +48,22 @@ In **Logs › Sources**, each system shows its listed sources with search, kind 
 On a source the host permits, **Debug** (in **Logs › Sources** and in the Browse header) starts a capture for 15 minutes, 1 hour or 4 hours; **Always** (available only under `--allow-capture`) collects continuously across browser closes and restarts until turned off or the host revokes access. Only modes and durations the grant allows are offered, and the server refuses others. The control shows the requested mode versus what the host applied:
 
 - **Pending on host**: the agent hasn't picked the session up yet (it checks in every 15 seconds).
-- **Applied: Collecting** / **Applied: Waiting for container**: the agent is reading the container's output, or will as soon as it runs again.
+- **Applied: Collecting**, **Applied: Waiting for container**, or **Applied: Waiting for journal**: the agent is reading a source or waiting to reopen its stream.
 - **Stop pending on host**: **Stop now** took effect on the server (new uploads are refused immediately) and is waiting for the host's next sync confirmation.
 - **Capture stopped: container replaced · Review replacement**: an **Always** container was recreated under the same name with a new ID. Collection stops, old history stays with the old ID, and the replacement starts **Off** without inheriting the grant.
 - An error such as *The container's logging driver can't be read back*: the container uses a logging driver (for example `none`) that Docker can't replay.
 
-Capture starts when the session starts, not earlier, and doesn't change the application, restart the container or need the browser to stay open. Each active reader holds a lease renewed at most every 60 seconds on sync; if the server becomes unreachable, the agent stops reading no later than 60 seconds after its last renewal and does not backfill the missed interval on reconnect (the missed interval is recorded as a coverage gap). **Stop now** ends capture at once at the server and shows **Stop pending on host** until confirmed.
+Capture never reads before the session starts, changes the application, restarts a container, or needs the browser to stay open. Each reader holds a run lease of at most 60 seconds, renewed on sync. If the server becomes unreachable, the agent stops reading by lease expiry and does not backfill the missed interval on reconnect. The dashboard records the coverage gap. **Stop now** ends capture at once at the server and shows **Stop pending on host** until confirmed.
 
-The agent reads stdout and stderr (or the combined stream of TTY containers) through the Docker Engine, keeps at most 8 KiB per line (longer lines are marked truncated), redacts well-known credential fields such as `password=` and `Authorization:` headers, and uploads in batches of at most 64 KiB. Arbitrary application output can still contain secrets. Log uploads never count as metric check-ins.
+The agent reads stdout and stderr (or the combined TTY stream) through the Docker Engine. For selected service units it collects normal journal context, and for the kernel it collects warnings and worse. Journal capture skips container records from Docker's journald driver to avoid duplicate collection. It starts at the journal tail and resumes from the last acknowledged cursor while its lease remains valid. If rotation invalidates that cursor, the agent marks a gap and tries up to 200 entries from the last 15 minutes, never earlier than the session start. After a lease lapse it follows the live tail instead of using the old cursor.
+
+For either source kind, the agent keeps at most 8 KiB per line (longer lines are marked truncated), redacts well-known credential fields such as `password=` and `Authorization:` headers, and uploads in batches of at most 64 KiB. Arbitrary application output can still contain secrets. Log uploads never count as metric check-ins.
 
 ## Browse
 
-**Logs › Browse** shows captured entries for one system, newest first, for the last 15 minutes by default. Filter by source, time window, severity (including **Unknown**), Docker stream and literal text; the search text never goes into the page URL. Expand an entry for the full message and its details, and **Show surrounding entries** for the entries around it from the same source, without the other filters. **Follow** adds new entries while the tab is visible; **Pause** stops it. Neither changes what the host collects.
+**Logs › Browse** shows captured entries for one system, newest first, for the last 15 minutes by default. Filter by source, time window, severity (including **Unknown**), stream and literal text; the search text never goes into the page URL. Expand an entry for the full message and its details, and **Show surrounding entries** for the entries around it from the same source, without the other filters. **Follow** adds new entries while the tab is visible; **Pause** stops it. Neither changes what the host collects.
 
-Severity comes only from a structured level in the line (JSON `level`/`severity`, or `level=`); output on stderr is not treated as an error.
+Docker severity comes only from a structured level in the line (JSON `level`/`severity`, or `level=`); stderr is not treated as an error. Journal severity comes from syslog priority when present, and the entry details show the unit, boot ID and priority.
 
 The **Logs** button on a system page opens Browse for that system; the **Logs** link on a container row opens it for that exact container, if the host lists it.
 

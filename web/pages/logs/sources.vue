@@ -63,6 +63,12 @@ const UNAVAILABLE_REASON: Record<string, string> = {
   error: "The Docker engine didn't answer the agent.",
 };
 
+const JOURNAL_UNAVAILABLE_REASON: Record<string, string> = {
+  denied: "The agent can't read this host's system journal.",
+  missing: "No systemd journal was found on this host.",
+  error: "The system journal didn't answer the agent.",
+};
+
 function dockerUnavailable(coverage: SourceCoverage | null): string | null {
   const docker = coverage?.docker;
   return docker?.status === "unavailable" ? UNAVAILABLE_REASON[docker.reason] ?? UNAVAILABLE_REASON.error! : null;
@@ -71,6 +77,11 @@ function dockerUnavailable(coverage: SourceCoverage | null): string | null {
 const LEASE_MS = 60_000;
 function isHostOffline(system: LogCatalogSystem): boolean {
   return system.syncedAt != null && now.value - system.syncedAt > LEASE_MS;
+}
+
+function journalUnavailable(coverage: SourceCoverage | null): string | null {
+  const journal = coverage?.journal;
+  return journal?.status === "unavailable" ? JOURNAL_UNAVAILABLE_REASON[journal.reason] ?? JOURNAL_UNAVAILABLE_REASON.error! : null;
 }
 
 function hasRetainedHistory(system: LogCatalogSystem): boolean {
@@ -101,8 +112,13 @@ function reviewReplacement(entry: LogCatalogSystem, source: LogSource, replaceme
 }
 const STATE_COLOR: Record<string, "success" | "warning" | "info" | "neutral" | "error"> = {
   running: "success",
+  active: "success",
   paused: "warning",
   restarting: "info",
+  activating: "info",
+  deactivating: "info",
+  reloading: "info",
+  failed: "error",
   missing: "error",
 };
 
@@ -251,6 +267,15 @@ const columnsFor = (entry: LogCatalogSystem): TableColumn<LogSource>[] => [
               icon="i-lucide-wifi-off"
               title="Agent offline · retained history available"
               :description="`${syncLabel(entry)}. You can still browse retained entries while the host is unreachable.`"
+            />
+          </div>
+          <div v-if="journalUnavailable(entry.coverage)" class="p-4 pt-0">
+            <UAlert
+              color="warning"
+              variant="subtle"
+              icon="i-lucide-scroll-text"
+              title="Journal inventory unavailable · Set up sharing on host"
+              :description="journalUnavailable(entry.coverage)!"
             />
           </div>
 

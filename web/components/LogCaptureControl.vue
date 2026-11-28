@@ -15,12 +15,21 @@ const LEASE_MS = 60_000;
 const DURATION_LABEL: Record<number, string> = { 15: "15 min", 60: "1 hour", 240: "4 hours" };
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
 
-const REASON: Record<NonNullable<LogCapture["reason"]>, string> = {
-  unsupported: "The container's logging driver can't be read back",
-  missing: "The container no longer exists",
-  denied: "Permission lost: the agent can't read the Docker socket",
-  error: "The agent couldn't read the container's logs",
-};
+const REASON = computed<Record<NonNullable<LogCapture["reason"]>, string>>(() =>
+  props.source.kind === "journal"
+    ? {
+        unsupported: "This journal source can't be read back",
+        missing: "The journal or unit was not found",
+        denied: "The agent can't read the system journal",
+        error: "The agent couldn't read this journal source",
+      }
+    : {
+        unsupported: "The container's logging driver can't be read back",
+        missing: "The container no longer exists",
+        denied: "The agent can't read the Docker socket",
+        error: "The agent couldn't read the container's logs",
+      }
+);
 
 const hostOffline = computed(() => props.syncedAt != null && now.value - props.syncedAt > LEASE_MS);
 
@@ -51,8 +60,13 @@ const applied = computed(() => {
       color: "success" as const,
     };
   }
-  if (c.applied === "waiting") return { label: "Applied: Waiting for container", color: "info" as const };
-  if (c.applied === "failed") return { label: c.reason ? REASON[c.reason] : REASON.error, color: "error" as const };
+  if (c.applied === "waiting") {
+    return {
+      label: props.source.kind === "journal" ? "Applied: Waiting for journal" : "Applied: Waiting for container",
+      color: "info" as const,
+    };
+  }
+  if (c.applied === "failed") return { label: REASON.value[c.reason ?? "error"], color: "error" as const };
   return { label: "Pending on host", color: "warning" as const };
 });
 
@@ -62,7 +76,12 @@ const endBadge = computed(() => {
   const reason = justExpired.value ? "expired" : props.source.lastCapture?.endReason;
   if (reason === "revoked") return { label: "Permission lost · grant revoked", color: "warning" as const };
   if (reason === "expired") return { label: "Debug session expired", color: "neutral" as const };
-  if (reason === "missing") return { label: "Capture stopped: container missing", color: "warning" as const };
+  if (reason === "missing") {
+    return {
+      label: props.source.kind === "journal" ? "Capture stopped: journal source missing" : "Capture stopped: container missing",
+      color: "warning" as const,
+    };
+  }
   if (props.source.replaces) return { label: "New replacement · Off", color: "info" as const };
   return null;
 });

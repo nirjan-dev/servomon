@@ -13,12 +13,14 @@ export const MAX_SYNC_SOURCES = 1000;
 export const MAX_SYNC_BYTES = 512 * 1024;
 
 export const DOCKER_SOURCE_ID = /^docker:[A-Za-z0-9:-]{1,128}\/[0-9a-f]{64}$/;
+export const JOURNAL_SOURCE_ID = /^journal:[0-9a-f]{32}\/(?:kernel|[A-Za-z0-9_.@-]{1,128}(?<!@)\.service)$/;
+export const SOURCE_ID = /^(?:docker:[A-Za-z0-9:-]{1,128}\/[0-9a-f]{64}|journal:[0-9a-f]{32}\/(?:kernel|[A-Za-z0-9_.@-]{1,128}(?<!@)\.service))$/;
 const PRINTABLE = /^[^\u0000-\u001f\u007f-\u009f]+$/;
 const GRANT_ID = /^[A-Za-z0-9-]{8,64}$/;
 
 /**
  * Host exposure: `list` publishes metadata only; `timed` permits Debug
- * sessions of at most one hour; `capture` permits Debug up to four hours.
+ * sessions of at most one hour; `capture` permits Debug up to four hours and Always.
  */
 export type SourceAccess = "list" | "timed" | "capture";
 
@@ -27,10 +29,14 @@ export const DEBUG_MINUTES: Record<SourceAccess, number[]> = { list: [], timed: 
 export const ALLOW_ALWAYS: Record<SourceAccess, boolean> = { list: false, timed: false, capture: true };
 const sourceSchema = z
   .object({
-    id: z.string().regex(DOCKER_SOURCE_ID),
-    kind: z.literal("docker"),
+    id: z.string().regex(SOURCE_ID),
+    kind: z.enum(["docker", "journal"]),
     name: z.string().min(1).max(128).regex(PRINTABLE),
-    state: z.enum(["created", "running", "paused", "restarting", "removing", "exited", "dead", "missing", "unknown"]),
+    state: z.enum([
+      "created", "running", "paused", "restarting", "removing", "exited", "dead",
+      "active", "inactive", "failed", "activating", "deactivating", "reloading",
+      "missing", "unknown",
+    ]),
     // Hidden sources are never synced.
     access: z.enum(["list", "timed", "capture"]),
     // Identifies one host grant: sharing again creates a new grant, which starts Off.
@@ -38,6 +44,8 @@ const sourceSchema = z
     replacedBy: z.string().regex(DOCKER_SOURCE_ID).optional(),
   })
   .strict()
+  .refine((source) => (source.kind === "docker" ? DOCKER_SOURCE_ID.test(source.id) : JOURNAL_SOURCE_ID.test(source.id)), "source kind matches ID")
+  .refine((source) => source.kind === "docker" || source.replacedBy === undefined, "only Docker sources report replacements")
   .refine((source) => (source.access === "list") === (source.grant === undefined), "capture grants carry a grant ID");
 
 const coverageSchema = z.discriminatedUnion("status", [
@@ -58,7 +66,7 @@ export const inventorySyncSchema = z
   .object({
     /** The host's local policy revision this inventory reflects. */
     revision: z.number().int().nonnegative(),
-    coverage: z.object({ docker: coverageSchema }).strict(),
+    coverage: z.object({ docker: coverageSchema, journal: coverageSchema.optional() }).strict(),
     sources: z
       .array(sourceSchema)
       .max(MAX_SYNC_SOURCES)

@@ -45,6 +45,7 @@ db.exec(`
     received_at INTEGER NOT NULL,
     records INTEGER NOT NULL,
     dropped INTEGER NOT NULL,
+    gap TEXT,
     PRIMARY KEY (agent_id, id)
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS batches_received ON batches (received_at);
@@ -74,7 +75,8 @@ db.exec(`
     severity TEXT NOT NULL,
     message TEXT NOT NULL,
     truncated INTEGER NOT NULL,
-    bytes INTEGER NOT NULL
+    bytes INTEGER NOT NULL,
+    meta TEXT
   );
   CREATE INDEX IF NOT EXISTS records_system ON records (system, seq);
   CREATE INDEX IF NOT EXISTS records_source ON records (system, source, seq);
@@ -87,6 +89,7 @@ for (const sql of [
   "ALTER TABLE sessions ADD COLUMN stop_confirmed INTEGER NOT NULL DEFAULT 1",
   "ALTER TABLE sessions ADD COLUMN replaced_by TEXT",
   "ALTER TABLE batches ADD COLUMN gap TEXT",
+  "ALTER TABLE records ADD COLUMN meta TEXT",
 ]) {
   try {
     db.exec(sql);
@@ -131,6 +134,14 @@ function session(row) {
 }
 
 function entry(row) {
+  let meta = null;
+  if (typeof row.meta === "string" && row.meta) {
+    try {
+      meta = JSON.parse(row.meta);
+    } catch {
+      meta = null;
+    }
+  }
   return {
     seq: row.seq,
     receivedAt: row.received_at,
@@ -141,12 +152,12 @@ function entry(row) {
     severity: row.severity,
     message: row.message,
     truncated: row.truncated === 1,
+    ...(meta ? { meta } : {}),
   };
 }
 
 const ENTRY_COLUMNS =
-  "seq, source, (SELECT s.name FROM sessions s WHERE s.id = records.session) AS source_name, received_at, source_time, stream, severity, message, truncated, bytes";
-
+  "seq, source, (SELECT s.name FROM sessions s WHERE s.id = records.session) AS source_name, received_at, source_time, stream, severity, message, truncated, bytes, meta";
 const statements = {
   activeFor: db.prepare(`SELECT * FROM sessions WHERE agent_id = ? AND source = ? AND ${ACTIVE}`),
   activeOfAgent: db.prepare(`SELECT * FROM sessions WHERE agent_id = ? AND ${ACTIVE}`),
@@ -180,8 +191,8 @@ const statements = {
   ),
   sessionById: db.prepare(`SELECT * FROM sessions WHERE id = ? AND agent_id = ? AND source = ? AND ${ACTIVE}`),
   insertRecord: db.prepare(
-    `INSERT INTO records (system, agent_id, source, session, received_at, source_time, stream, severity, message, truncated, bytes)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO records (system, agent_id, source, session, received_at, source_time, stream, severity, message, truncated, bytes, meta)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ),
   newest: db.prepare("SELECT max(seq) AS seq FROM records WHERE system = ?"),
   record: db.prepare(`SELECT ${ENTRY_COLUMNS} FROM records WHERE system = ? AND seq = ? AND received_at >= ?`),
@@ -260,12 +271,18 @@ const ops = {
         const synced = sources.get(row.source);
         const missingOrGone = !synced || synced.state === "missing";
         if (row.mode === "always" && missingOrGone) {
-          let replacement = synced?.replacedBy ?? null;
-          if (!replacement) {
-            for (const candidate of sources.values()) {
-              if (candidate.id !== row.source && candidate.name === row.name && candidate.state !== "missing") {
-                replacement = candidate.id;
-                break;
+          let replacement = null;
+          if (row.source.startsWith("docker:")) {
+            replacement = synced?.replacedBy ?? null;
+            if (!replacement) {
+              for (const candidate of sources.values()) {
+                if (
+                  candidate.id.startsWith("docker:") && candidate.id !== row.source &&
+                  candidate.name === row.name && candidate.state !== "missing"
+                ) {
+                  replacement = candidate.id;
+                  break;
+                }
               }
             }
           }
@@ -366,7 +383,18 @@ const ops = {
       }
       for (const r of a.records) {
         statements.insertRecord.run(
-          row.system, a.agentId, a.source, a.session, a.now, r.time, r.stream, r.severity, r.message, r.truncated ? 1 : 0, r.bytes,
+          row.system,
+          a.agentId,
+          a.source,
+          a.session,
+          a.now,
+          r.time,
+          r.stream,
+          r.severity,
+          r.message,
+          r.truncated ? 1 : 0,
+          r.bytes,
+          r.meta ? JSON.stringify(r.meta) : null,
         );
       }
       return { status: "accepted", accepted: a.records.length };

@@ -10,6 +10,8 @@ import {
   DB_ID,
   type Daemon,
   type Host,
+  journalId,
+  MACHINE_ID,
   PROXY_ID,
   sourceId,
   startDaemon,
@@ -146,9 +148,11 @@ Deno.test("sessions outside the local grant are never read", async () => {
     assertEquals((await cli(host, ["share", sourceId(BACKUP_ID), "--list-only"])).code, 0);
     const now = Date.now();
     const daemon = startDaemon(host, {
-      sessions: () => [
+      sessions: (sync) => [
         // A grant ID the host never issued (stale or replayed).
         { source: sourceId(PROXY_ID), session: SESSION, grant: "not-the-current-grant", startedAt: now, until: now + 60_000 },
+        // Always under a timed-only grant is refused by the agent even if the server asks.
+        { source: sourceId(PROXY_ID), session: "44444444-4444-4444-8444-444444444444", grant: grantOf(sync, sourceId(PROXY_ID)) ?? "none", mode: "always", startedAt: now, until: null },
         // List only: names, never contents.
         { source: sourceId(BACKUP_ID), session: "22222222-2222-4222-8222-222222222222", grant: "any-grant-id", startedAt: now, until: now + 60_000 },
         // Hidden.
@@ -302,6 +306,96 @@ Deno.test("Always sessions run only under --allow-capture and never under --time
   });
 });
 
+async function setupJournalHost(host: Host) {
+  const machineFile = `${host.dir}/machine-id`;
+  await Deno.writeTextFile(machineFile, `${MACHINE_ID}\n`);
+  await Deno.writeTextFile(`${host.dir}/.env`, `SERVER_URL=${host.server.url}\nNAME=test-host\nSERVOMON_MACHINE_ID_FILE=${machineFile}\n`);
+  await Deno.writeTextFile(
+    `${host.bin}/systemctl`,
+    `#!/bin/sh
+case "$*" in
+  *list-units*)
+    echo "docker.service loaded active running Docker Engine"
+    echo "backup.service loaded active running Nightly Backup"
+    ;;
+  *list-unit-files*)
+    echo "docker.service enabled enabled"
+    echo "backup.service enabled enabled"
+    ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+}
+
+Deno.test("journal capture: units collect normal context, kernel collects warnings and worse, and Docker journald container copies are excluded", async () => {
+  await withHost(async (host) => {
+    await setupJournalHost(host);
+    const callsFile = `${host.dir}/journalctl-calls.txt`;
+    await Deno.writeTextFile(
+      `${host.bin}/journalctl`,
+      `#!/bin/sh
+echo "$*" >> '${callsFile}'
+case "$*" in
+  *"-n 0 --show-cursor"*)
+    echo "-- No entries --"
+    echo "-- cursor: s=head;i=1;b=b001;m=1;t=1;x=1"
+    exit 0
+    ;;
+  *--unit=docker.service*)
+    echo '{"__CURSOR":"c-d1","__REALTIME_TIMESTAMP":"1700000000111000","_BOOT_ID":"aa11bb22cc33dd44ee55ff6677889900","_SYSTEMD_UNIT":"docker.service","PRIORITY":"6","MESSAGE":"Starting Docker Application Container Engine"}'
+    echo '{"__CURSOR":"c-d2","__REALTIME_TIMESTAMP":"1700000000222000","_BOOT_ID":"aa11bb22cc33dd44ee55ff6677889900","_SYSTEMD_UNIT":"docker.service","CONTAINER_ID":"1234567890ab","CONTAINER_ID_FULL":"1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef","PRIORITY":"3","MESSAGE":"container output via journald driver"}'
+    echo '{"__CURSOR":"c-d3","__REALTIME_TIMESTAMP":"1700000000333000","_BOOT_ID":"aa11bb22cc33dd44ee55ff6677889900","UNIT":"docker.service","MESSAGE":"Started Docker token=secret123"}'
+    echo '{"__CURSOR":"c-d4","__REALTIME_TIMESTAMP":"1700000000444000","_BOOT_ID":"aa11bb22cc33dd44ee55ff6677889900","_SYSTEMD_UNIT":"docker.service","PRIORITY":"7","MESSAGE":[98,105,110,10,50]}'
+    sleep 30
+    ;;
+  *-k*)
+    echo '{"__CURSOR":"c-k1","__REALTIME_TIMESTAMP":"1700000000555000","_BOOT_ID":"aa11bb22cc33dd44ee55ff6677889900","_TRANSPORT":"kernel","PRIORITY":"4","MESSAGE":"EXT4-fs warning: mounting with errors"}'
+    echo '{"__CURSOR":"c-k2","__REALTIME_TIMESTAMP":"1700000000666000","_BOOT_ID":"aa11bb22cc33dd44ee55ff6677889900","_TRANSPORT":"kernel","PRIORITY":"2","MESSAGE":"I/O critical failure"}'
+    sleep 30
+    ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+
+    const dockerUnit = journalId("docker.service");
+    const kernelSource = journalId("kernel");
+    assertEquals((await cli(host, ["share", dockerUnit, kernelSource, "--allow-capture"])).code, 0);
+    const startedAt = Date.now();
+    const daemon = startDaemon(host, {
+      sessions: (sync) => {
+        const dg = grantOf(sync, dockerUnit);
+        const kg = grantOf(sync, kernelSource);
+        const out: CaptureSession[] = [];
+        if (dg) out.push({ source: dockerUnit, session: SESSION, grant: dg, mode: "always", startedAt, until: null });
+        if (kg) out.push({ source: kernelSource, session: "22222222-2222-4222-8222-222222222222", grant: kg, mode: "debug", startedAt, until: startedAt + 60_000 });
+        return out;
+      },
+    });
+    try {
+      await daemon.waitFor(() => accepted(daemon).length >= 5, "unit and kernel records are uploaded");
+      const unitRecords = daemon.uploads.filter((b) => b.source === dockerUnit).flatMap((b) => b.records);
+      const kernelRecords = daemon.uploads.filter((b) => b.source === kernelSource).flatMap((b) => b.records);
+      assertEquals(unitRecords.map((r) => [r.message, r.severity, r.stream, r.meta]), [
+        ["Starting Docker Application Container Engine", "info", "journal", { unit: "docker.service", boot: "aa11bb22cc33dd44ee55ff6677889900", priority: 6 }],
+        ["Started Docker token=[REDACTED]", "unknown", "journal", { unit: "docker.service", boot: "aa11bb22cc33dd44ee55ff6677889900", priority: null }],
+        ["bin\n2", "debug", "journal", { unit: "docker.service", boot: "aa11bb22cc33dd44ee55ff6677889900", priority: 7 }],
+      ]);
+      assert(!unitRecords.some((r) => r.message.includes("container output")), "Docker journald container records are excluded");
+      assertEquals(kernelRecords.map((r) => [r.message, r.severity, r.stream, r.meta]), [
+        ["EXT4-fs warning: mounting with errors", "warning", "kernel", { unit: "kernel", boot: "aa11bb22cc33dd44ee55ff6677889900", priority: 4 }],
+        ["I/O critical failure", "critical", "kernel", { unit: "kernel", boot: "aa11bb22cc33dd44ee55ff6677889900", priority: 2 }],
+      ]);
+      const calls = await Deno.readTextFile(callsFile);
+      assert(calls.includes("--unit=docker.service") && !/--unit=docker\.service.*--priority/.test(calls), "selected units collect normal context");
+      assert(/-k.*--priority=0\.\.4|--priority=0\.\.4.*-k/.test(calls), "kernel collects warnings and worse (priority 0..4)");
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
 Deno.test("a disconnected reader stops when its lease expires and does not backfill the missed interval on reconnect", async () => {
   await withHost(async (host) => {
     assertEquals((await cli(host, ["share", sourceId(BACKUP_ID), "--allow-capture"])).code, 0);
@@ -372,6 +466,120 @@ Deno.test("a replaced container reports replacedBy on the missing source and the
       assertEquals(host.engine.openLogStreams(newBackupId), 0, "replacement container never inherits grant");
     } finally {
       await daemon.stop();
+    }
+  });
+});
+
+Deno.test("journal checkpoints resume by cursor after restart, report rotation gaps, and skip replay after lease expiry", async () => {
+  await withHost(async (host) => {
+    await setupJournalHost(host);
+    const callsFile = `${host.dir}/journalctl-cursor-calls.txt`;
+    const modeFile = `${host.dir}/journalctl-mode.txt`;
+    await Deno.writeTextFile(modeFile, "first");
+    await Deno.writeTextFile(
+      `${host.bin}/journalctl`,
+      `#!/bin/sh
+echo "$*" >> '${callsFile}'
+mode=$(cat '${modeFile}')
+case "$*" in
+  *"-n 0 --show-cursor"*)
+    if [ "$mode" = "lease" ]; then
+      echo "-- cursor: c-recover"
+      exit 0
+    fi
+    echo "-- No entries --"
+    echo "-- cursor: c-init"
+    exit 0
+    ;;
+  *"--cursor=c-1 -n 1"*)
+    if [ "$mode" = "expired" ]; then
+      echo '{"__CURSOR":"c-99","MESSAGE":"rotated head"}'
+    else
+      echo '{"__CURSOR":"c-1","MESSAGE":"first entry"}'
+    fi
+    exit 0
+    ;;
+  *"--after-cursor=c-1"*)
+    echo '{"__CURSOR":"c-2","__REALTIME_TIMESTAMP":"1700000001000000","_BOOT_ID":"bb0011223344556677889900aabbccdd","_SYSTEMD_UNIT":"backup.service","PRIORITY":"6","MESSAGE":"resumed from cursor"}'
+    sleep 30
+    ;;
+  *"-n 200 --since="*)
+    echo '{"__CURSOR":"c-100","__REALTIME_TIMESTAMP":"1700000002000000","_BOOT_ID":"bb0011223344556677889900aabbccdd","_SYSTEMD_UNIT":"backup.service","PRIORITY":"4","MESSAGE":"bounded catch-up after gap"}'
+    sleep 30
+    ;;
+  *"--after-cursor=c-recover"*)
+    echo '{"__CURSOR":"c-live","__REALTIME_TIMESTAMP":"1700000003000000","_SYSTEMD_UNIT":"backup.service","PRIORITY":"6","MESSAGE":"live after lease renewal"}'
+    sleep 30
+    ;;
+  *"--after-cursor=c-init"*)
+    echo '{"__CURSOR":"c-1","__REALTIME_TIMESTAMP":"1700000000000000","_BOOT_ID":"bb0011223344556677889900aabbccdd","_SYSTEMD_UNIT":"backup.service","PRIORITY":"6","MESSAGE":"first entry"}'
+    sleep 30
+    ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+
+    const backupUnit = journalId("backup.service");
+    assertEquals((await cli(host, ["share", backupUnit, "--timed-only"])).code, 0);
+    const startedAt = Date.now();
+    const sessions = (sync: SyncBody): CaptureSession[] => {
+      const grant = grantOf(sync, backupUnit);
+      return grant ? [{ source: backupUnit, session: SESSION, grant, startedAt, until: startedAt + 60_000 }] : [];
+    };
+
+    // 1. Initial run captures c-1 and checkpoints the opaque cursor.
+    const first = startDaemon(host, { sessions });
+    try {
+      await first.waitFor(() => accepted(first).length === 1, "first entry delivered");
+      assertEquals(accepted(first)[0].message, "first entry");
+      assertEquals(first.uploads[0].gap, undefined);
+      await new Promise((r) => setTimeout(r, 300));
+    } finally {
+      await first.stop();
+    }
+
+    // 2. Restart with valid cursor c-1: verifies cursor and resumes with --after-cursor=c-1, no gap.
+    await Deno.writeTextFile(modeFile, "resume");
+    const second = startDaemon(host, { sessions });
+    try {
+      await second.waitFor(() => accepted(second).length === 1, "resumed entry delivered");
+      assertEquals(accepted(second)[0].message, "resumed from cursor");
+      assertEquals(second.uploads[0].gap, undefined);
+    } finally {
+      await second.stop();
+    }
+
+    // 3. Force checkpoint back to c-1, simulate journal rotation (cursor check returns c-99 != c-1): records gap and uses bounded catch-up.
+    await Deno.writeTextFile(`${host.dir}/log-checkpoints.json`, JSON.stringify({ [SESSION]: "c-1" }));
+    await Deno.writeTextFile(modeFile, "expired");
+    const third = startDaemon(host, { sessions });
+    try {
+      await third.waitFor(() => accepted(third).length === 1, "catch-up entry delivered");
+      assertEquals(accepted(third)[0].message, "bounded catch-up after gap");
+      assertEquals(third.uploads[0].gap, "cursor");
+      const calls = await Deno.readTextFile(callsFile);
+      assert(calls.includes("-n 200") && calls.includes("--since="), "expired cursor uses bounded catch-up");
+    } finally {
+      await third.stop();
+    }
+
+    // 4. An otherwise usable cursor from an expired lease must not be replayed.
+    await Deno.writeTextFile(`${host.dir}/log-checkpoints.json`, JSON.stringify({
+      [SESSION]: { position: "c-1", leaseUntil: Date.now() - 1 },
+    }));
+    const beforeRecovery = (await Deno.readTextFile(callsFile)).length;
+    await Deno.writeTextFile(modeFile, "lease");
+    const recovered = startDaemon(host, { sessions });
+    try {
+      await recovered.waitFor(() => accepted(recovered).length === 1, "live entry delivered after lease renewal");
+      assertEquals(accepted(recovered)[0].message, "live after lease renewal");
+      assertEquals(recovered.uploads[0].gap, "lease");
+      const calls = (await Deno.readTextFile(callsFile)).slice(beforeRecovery);
+      assert(calls.includes("--after-cursor=c-recover"));
+      assert(!calls.includes("--cursor=c-1") && !calls.includes("-n 200"), "lease recovery does not replay the disconnected interval");
+    } finally {
+      await recovered.stop();
     }
   });
 });
