@@ -13,9 +13,9 @@
 // new records are dropped and counted. Batches go out one at a time, at most
 // once a second per session or when full; a retry resends the same batch ID
 // so the server never stores it twice. After an acknowledgement the
-// session's Docker timestamp or journal cursor is checkpointed so a restarted
-// agent can resume. Docker lines sharing the checkpoint's exact timestamp
-// are skipped (best effort).
+// agent can resume. Docker retains an occurrence count at its timestamp
+// boundary, so a reconnect does not discard genuine equal-timestamp repeats
+// when the engine replays the boundary in order (best effort).
 
 import { log } from "../../shared/lib/log.ts";
 import { type DockerLogLine, followDockerLogs, LogStreamError, type LogStreamName } from "./dockerLogs.ts";
@@ -45,6 +45,8 @@ export type UploadRecord = {
   message: string;
   truncated: boolean;
   meta?: JournalRecordMeta;
+  position?: string;
+  historical?: boolean;
 };
 export const MAX_MESSAGE_BYTES = 8 * 1024;
 export const MAX_BATCH_BYTES = 64 * 1024;
@@ -62,6 +64,8 @@ export type LogCaptureOptions = {
   dir: string;
   dockerSocket: string;
   timeoutMs: number;
+  /** Whether the server has advertised support for position and catch-up metadata. */
+  attentionPositions: () => boolean;
   /** Called when a session's applied state changes, so the next sync reports it promptly. */
   onChange: () => void;
 };
@@ -111,7 +115,17 @@ export function redact(message: string): string {
     .replace(/(\/\/[^\s/:@]+):[^\s/@]+@/g, `$1:${REDACTED}@`);
 }
 
-type Position = bigint | string | null;
+type DockerPosition = { ns: bigint; count: number | null };
+type Position = DockerPosition | string | null;
+
+function dockerPositionText(position: DockerPosition): string {
+  return position.count === null ? `${position.ns}` : `${position.ns}:${position.count}`;
+}
+
+function readDockerPosition(checkpoint: string | undefined): DockerPosition | null {
+  const match = /^(\d{1,25})(?::([1-9]\d{0,14}))?$/.exec(checkpoint ?? "");
+  return match ? { ns: BigInt(match[1]), count: match[2] ? Number(match[2]) : null } : null;
+}
 type Queued = { record: UploadRecord; checkpoint: Position; bytes: number };
 type Gap = "lease" | "cursor";
 
@@ -132,11 +146,10 @@ type Reader = {
   dropped: number;
   gap: Gap | null;
   /**
-   * Newest engine timestamp read (queued or delivered). A reopened stream
-   * starts there and skips lines up to it, which the engine replays; lines
-   * sharing that exact timestamp are lost (best effort).
+   * Latest Docker timestamp and number of occurrences read there, including
+   * queued records. Null count denotes a legacy timestamp-only checkpoint.
    */
-  lastNs: bigint | null;
+  lastDocker: DockerPosition | null;
   /** Newest journal cursor read (queued or delivered). */
   lastCursor: string | null;
   firstQueuedAt: number;
@@ -183,10 +196,18 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
     scheduleUpload(reader.queuedBytes >= MAX_BATCH_BYTES ? 0 : BATCH_DELAY_MS);
   }
 
-  function enqueueDocker(reader: Reader, line: DockerLogLine, replayedThrough: bigint | null): void {
+  function enqueueDocker(reader: Reader, line: DockerLogLine, historical: boolean): void {
     if (reader.abort.signal.aborted) return;
-    if (line.timeNs !== null && replayedThrough !== null && line.timeNs <= replayedThrough) return;
-    if (line.timeNs !== null && (reader.lastNs === null || line.timeNs > reader.lastNs)) reader.lastNs = line.timeNs;
+    const ns = line.timeNs;
+    let checkpoint: DockerPosition | null = null;
+    if (ns !== null && ns >= 0n) {
+      const last = reader.lastDocker;
+      if (!last || ns > last.ns) checkpoint = { ns, count: 1 };
+      else if (ns === last.ns && last.count !== null && last.count < 999_999_999_999_999) {
+        checkpoint = { ns, count: last.count + 1 };
+      }
+      if (checkpoint) reader.lastDocker = checkpoint;
+    }
     const redacted = redact(line.message);
     const message = truncateUtf8(redacted, MAX_MESSAGE_BYTES);
     const record: UploadRecord = {
@@ -195,11 +216,12 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
       severity: severityOf(message),
       message,
       truncated: line.truncated || message !== redacted,
+      ...(options.attentionPositions() && checkpoint ? { position: dockerPositionText(checkpoint), ...(historical ? { historical: true } : {}) } : {}),
     };
-    enqueueRecord(reader, record, line.timeNs);
+    enqueueRecord(reader, record, checkpoint);
   }
 
-  function enqueueJournal(reader: Reader, line: JournalLogLine): void {
+  function enqueueJournal(reader: Reader, line: JournalLogLine, historical: boolean): void {
     if (reader.abort.signal.aborted) return;
     if (line.cursor) reader.lastCursor = line.cursor;
     const redacted = redact(line.message);
@@ -211,6 +233,7 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
       message,
       truncated: line.truncated || message !== redacted,
       meta: line.meta,
+      ...(options.attentionPositions() && line.cursor ? { position: line.cursor, ...(historical ? { historical: true } : {}) } : {}),
     };
     enqueueRecord(reader, record, line.cursor);
   }
@@ -219,6 +242,7 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
     const { signal } = reader.abort;
     while (!signal.aborted) {
       let wait = REOPEN_MS;
+      const reopenedAt = Date.now();
       try {
         if (reader.kind === "journal") {
           await followJournalLogs({
@@ -230,19 +254,30 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
             onGap: () => {
               reader.gap ??= "cursor";
             },
-            onLine: (line) => enqueueJournal(reader, line),
+            onLine: (line, historical) => enqueueJournal(reader, line, historical),
             onOpen: () => setReport(reader, { session: reader.session.session, state: "reading" }),
           });
         } else {
-          const replayedThrough = reader.lastNs;
-          const sinceNs = replayedThrough ?? BigInt(reader.startAtMs) * 1_000_000n;
+          const boundary = reader.lastDocker;
+          const sinceNs = boundary?.ns ?? BigInt(reader.startAtMs) * 1_000_000n;
+          let skip = boundary?.count ?? Number.POSITIVE_INFINITY;
           await followDockerLogs({
             socket: options.dockerSocket,
             containerId: reader.target,
             sinceNs,
             maxLineBytes: MAX_MESSAGE_BYTES,
             signal,
-            onLine: (line) => enqueueDocker(reader, line, replayedThrough),
+            onLine: (line) => {
+              if (line.timeNs !== null && line.timeNs < sinceNs) return;
+              if (boundary && line.timeNs === boundary.ns && skip > 0) {
+                skip--;
+                return;
+              }
+              // Even without a surviving checkpoint, Docker may resend
+              // buffered lines from the session start. Keep them for review,
+              // but never page on output already present when this read began.
+              enqueueDocker(reader, line, line.timeNs !== null && line.timeNs / 1_000_000n < reopenedAt);
+            },
             onOpen: () => setReport(reader, { session: reader.session.session, state: "reading" }),
           });
         }
@@ -285,7 +320,7 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
       queuedBytes: 0,
       dropped: 0,
       gap: resumedAfterGap ? "lease" : null,
-      lastNs: kind === "docker" && checkpoint && /^\d{1,25}$/.test(checkpoint) ? BigInt(checkpoint) : null,
+      lastDocker: kind === "docker" ? readDockerPosition(checkpoint) : null,
       lastCursor: kind === "journal" && checkpoint ? checkpoint : null,
       firstQueuedAt: 0,
       done: Promise.resolve(),
@@ -359,10 +394,7 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
       if (records.length >= 1000) break;
       records.push(item.record);
       size += item.bytes;
-      if (
-        typeof item.checkpoint === "string" ||
-        (typeof item.checkpoint === "bigint" && (typeof checkpoint !== "bigint" || item.checkpoint > checkpoint))
-      ) checkpoint = item.checkpoint;
+      if (item.checkpoint !== null) checkpoint = item.checkpoint;
     }
     return {
       id: envelope.batch,
@@ -383,7 +415,8 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
     if (batch.gap && reader.gap === batch.gap) reader.gap = null;
     if (reader.queue.length) reader.firstQueuedAt = Date.now() - BATCH_DELAY_MS;
     if (batch.checkpoint !== null) {
-      checkpoints[reader.session.session] = { position: batch.checkpoint.toString(), leaseUntil: reader.leaseUntil };
+      const position = typeof batch.checkpoint === "string" ? batch.checkpoint : dockerPositionText(batch.checkpoint);
+      checkpoints[reader.session.session] = { position, leaseUntil: reader.leaseUntil };
       saveCheckpoints();
     }
   }
