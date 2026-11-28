@@ -61,9 +61,20 @@ const UNAVAILABLE_REASON: Record<string, string> = {
   error: "The Docker engine didn't answer the agent.",
 };
 
+const JOURNAL_UNAVAILABLE_REASON: Record<string, string> = {
+  denied: "The agent can't read this host's system journal.",
+  missing: "No systemd journal was found on this host.",
+  error: "The system journal didn't answer the agent.",
+};
+
 function dockerUnavailable(coverage: SourceCoverage | null): string | null {
   const docker = coverage?.docker;
   return docker?.status === "unavailable" ? UNAVAILABLE_REASON[docker.reason] ?? UNAVAILABLE_REASON.error! : null;
+}
+
+function journalUnavailable(coverage: SourceCoverage | null): string | null {
+  const journal = coverage?.journal;
+  return journal?.status === "unavailable" ? JOURNAL_UNAVAILABLE_REASON[journal.reason] ?? JOURNAL_UNAVAILABLE_REASON.error! : null;
 }
 
 function syncLabel(system: LogCatalogSystem): string {
@@ -72,8 +83,13 @@ function syncLabel(system: LogCatalogSystem): string {
 
 const STATE_COLOR: Record<string, "success" | "warning" | "info" | "neutral" | "error"> = {
   running: "success",
+  active: "success",
   paused: "warning",
   restarting: "info",
+  activating: "info",
+  deactivating: "info",
+  reloading: "info",
+  failed: "error",
   missing: "error",
 };
 
@@ -198,6 +214,15 @@ const columnsFor = (system: string): TableColumn<LogSource>[] => [
               icon="i-lucide-container"
               title="Docker inventory unavailable · Set up sharing on host"
               :description="`${dockerUnavailable(entry.coverage)}${entry.sources.length ? ' Container states below may be out of date.' : ''}`"
+            />
+          </div>
+          <div v-if="journalUnavailable(entry.coverage)" class="p-4 pt-0">
+            <UAlert
+              color="warning"
+              variant="subtle"
+              icon="i-lucide-scroll-text"
+              title="Journal inventory unavailable · Set up sharing on host"
+              :description="journalUnavailable(entry.coverage)!"
             />
           </div>
 

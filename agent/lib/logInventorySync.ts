@@ -1,6 +1,6 @@
 import { log } from "../../shared/lib/log.ts";
 import { type CaptureSession, startLogCapture } from "./logCapture.ts";
-import { inventoryPayload, type Policy, readPolicy, scanDocker, writeSyncState } from "./logSources.ts";
+import { inventoryPayload, type Policy, readPolicy, scanAll, writeSyncState } from "./logSources.ts";
 
 export type LogInventorySyncOptions = {
   /** e.g. `${SERVER_URL}/api/logs/sync`; separate from metric ingestion and the command socket. */
@@ -91,7 +91,7 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
     if (!failures && !reportPending && policy.revision === syncedRevision && now - lastAttemptAt < options.intervalMs) return;
     lastAttemptAt = now;
     reportPending = false;
-    const payload = inventoryPayload(policy, await scanDocker(options.dockerSocket), capture.reports());
+    const payload = inventoryPayload(policy, await scanAll(options.dockerSocket), capture.reports());
     let response: Response;
     try {
       response = await fetch(options.url, {
@@ -151,5 +151,5 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
 function isSession(value: unknown): value is CaptureSession {
   const s = value as Partial<CaptureSession> | null;
   return typeof s?.source === "string" && typeof s.session === "string" && typeof s.grant === "string" &&
-    typeof s.startedAt === "number" && typeof s.until === "number";
+    typeof s.startedAt === "number" && (typeof s.until === "number" || s.until === null);
 }

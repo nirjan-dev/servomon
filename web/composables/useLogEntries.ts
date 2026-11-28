@@ -7,7 +7,14 @@ import { onMounted, onUnmounted, ref } from "vue";
 // most MAX_ROWS entries and nothing is cached across page loads.
 
 export type LogSeverity = "emergency" | "alert" | "critical" | "error" | "warning" | "notice" | "info" | "debug" | "unknown";
-export type LogStream = "stdout" | "stderr" | "tty";
+export type LogStream = "stdout" | "stderr" | "tty" | "journal" | "kernel";
+
+export type LogRecordMeta = {
+  unit: string | null;
+  boot: string | null;
+  priority: number | null;
+  messageId?: string | null;
+};
 
 export type LogEntry = {
   seq: number;
@@ -20,6 +27,7 @@ export type LogEntry = {
   severity: LogSeverity;
   message: string;
   truncated: boolean;
+  meta?: LogRecordMeta | null;
 };
 
 export type LogFilters = {

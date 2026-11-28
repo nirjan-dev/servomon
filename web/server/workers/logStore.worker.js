@@ -42,6 +42,7 @@ db.exec(`
     received_at INTEGER NOT NULL,
     records INTEGER NOT NULL,
     dropped INTEGER NOT NULL,
+    gap TEXT,
     PRIMARY KEY (agent_id, id)
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS batches_received ON batches (received_at);
@@ -57,13 +58,24 @@ db.exec(`
     severity TEXT NOT NULL,
     message TEXT NOT NULL,
     truncated INTEGER NOT NULL,
-    bytes INTEGER NOT NULL
+    bytes INTEGER NOT NULL,
+    meta TEXT
   );
   CREATE INDEX IF NOT EXISTS records_system ON records (system, seq);
   CREATE INDEX IF NOT EXISTS records_source ON records (system, source, seq);
   CREATE INDEX IF NOT EXISTS records_received ON records (received_at);
   PRAGMA user_version = 1;
 `);
+try {
+  db.exec("ALTER TABLE batches ADD COLUMN gap TEXT");
+} catch {
+  // already present
+}
+try {
+  db.exec("ALTER TABLE records ADD COLUMN meta TEXT");
+} catch {
+  // already present
+}
 
 function transaction(fn) {
   db.exec("BEGIN IMMEDIATE");
@@ -96,6 +108,14 @@ function session(row) {
 }
 
 function entry(row) {
+  let meta = null;
+  if (typeof row.meta === "string" && row.meta) {
+    try {
+      meta = JSON.parse(row.meta);
+    } catch {
+      meta = null;
+    }
+  }
   return {
     seq: row.seq,
     receivedAt: row.received_at,
@@ -106,12 +126,12 @@ function entry(row) {
     severity: row.severity,
     message: row.message,
     truncated: row.truncated === 1,
+    ...(meta ? { meta } : {}),
   };
 }
 
 const ENTRY_COLUMNS =
-  "seq, source, (SELECT s.name FROM sessions s WHERE s.id = records.session) AS source_name, received_at, source_time, stream, severity, message, truncated, bytes";
-
+  "seq, source, (SELECT s.name FROM sessions s WHERE s.id = records.session) AS source_name, received_at, source_time, stream, severity, message, truncated, bytes, meta";
 const statements = {
   activeFor: db.prepare(`SELECT * FROM sessions WHERE agent_id = ? AND source = ? AND ${ACTIVE}`),
   activeOfAgent: db.prepare(`SELECT * FROM sessions WHERE agent_id = ? AND ${ACTIVE}`),
@@ -123,12 +143,12 @@ const statements = {
   applied: db.prepare("UPDATE sessions SET applied = ?, applied_reason = ? WHERE id = ?"),
   batch: db.prepare("SELECT 1 FROM batches WHERE agent_id = ? AND id = ?"),
   insertBatch: db.prepare(
-    "INSERT INTO batches (agent_id, id, session, received_at, records, dropped) VALUES (?, ?, ?, ?, ?, ?)",
+    "INSERT INTO batches (agent_id, id, session, received_at, records, dropped, gap) VALUES (?, ?, ?, ?, ?, ?, ?)",
   ),
   sessionById: db.prepare(`SELECT * FROM sessions WHERE id = ? AND agent_id = ? AND source = ? AND ${ACTIVE}`),
   insertRecord: db.prepare(
-    `INSERT INTO records (system, agent_id, source, session, received_at, source_time, stream, severity, message, truncated, bytes)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO records (system, agent_id, source, session, received_at, source_time, stream, severity, message, truncated, bytes, meta)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ),
   newest: db.prepare("SELECT max(seq) AS seq FROM records WHERE system = ?"),
   record: db.prepare(`SELECT ${ENTRY_COLUMNS} FROM records WHERE system = ? AND seq = ? AND received_at >= ?`),
@@ -219,10 +239,21 @@ const ops = {
       if (statements.batch.get(a.agentId, a.batch)) return { status: "duplicate", accepted: 0 };
       const row = statements.sessionById.get(a.session, a.agentId, a.source, a.now);
       if (!row) return { status: "inactive", accepted: 0 };
-      statements.insertBatch.run(a.agentId, a.batch, a.session, a.now, a.records.length, a.dropped);
+      statements.insertBatch.run(a.agentId, a.batch, a.session, a.now, a.records.length, a.dropped, a.gap ?? null);
       for (const r of a.records) {
         statements.insertRecord.run(
-          row.system, a.agentId, a.source, a.session, a.now, r.time, r.stream, r.severity, r.message, r.truncated ? 1 : 0, r.bytes,
+          row.system,
+          a.agentId,
+          a.source,
+          a.session,
+          a.now,
+          r.time,
+          r.stream,
+          r.severity,
+          r.message,
+          r.truncated ? 1 : 0,
+          r.bytes,
+          r.meta ? JSON.stringify(r.meta) : null,
         );
       }
       return { status: "accepted", accepted: a.records.length };

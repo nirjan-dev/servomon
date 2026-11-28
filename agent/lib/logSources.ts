@@ -12,7 +12,7 @@
 
 import { EngineError, type EngineFailure, engineGetJson } from "./dockerEngine.ts";
 
-export type SourceKind = "docker";
+export type SourceKind = "docker" | "journal";
 /**
  * Host exposure levels, narrowest first: `list` publishes metadata only;
  * `timed` lets operators capture output in Debug sessions of at most one
@@ -26,8 +26,9 @@ const EXPOSURE_RANK: Record<Exposure, number> = { hidden: 0, list: 1, timed: 2, 
 export const MAX_SESSION_MS: Partial<Record<Exposure, number>> = { timed: 60 * 60_000, capture: 4 * 60 * 60_000 };
 
 export type DockerState = "created" | "running" | "paused" | "restarting" | "removing" | "exited" | "dead";
+export type JournalState = "active" | "inactive" | "failed" | "activating" | "deactivating" | "reloading";
 /** `missing`: a listed source the engine no longer reports; `unknown`: the engine could not be asked. */
-export type SourceState = DockerState | "missing" | "unknown";
+export type SourceState = DockerState | JournalState | "missing" | "unknown";
 
 export type Candidate = {
   id: string;
@@ -40,7 +41,7 @@ export type Candidate = {
 
 export type KindCoverage = { status: "ok" } | { status: "unavailable"; reason: EngineFailure; detail: string };
 
-export type Scan = { docker: KindCoverage; sources: Candidate[] };
+export type Scan = { docker: KindCoverage; journal: KindCoverage; sources: Candidate[] };
 
 export type PolicyEntry = {
   kind: SourceKind;
@@ -72,6 +73,9 @@ const MAX_NAME = 128;
 export function dockerSourceId(engine: string, containerId: string): string {
   return `docker:${engine}/${containerId}`;
 }
+export function journalSourceId(machineId: string, target: string): string {
+  return `journal:${machineId}/${target}`;
+}
 
 /** Display names come from the engine; keep them printable and short. */
 export function displayName(raw: string): string {
@@ -83,8 +87,28 @@ export function displayName(raw: string): string {
 type EngineInfo = { ID?: unknown };
 type EngineContainer = { Id?: unknown; Names?: unknown; State?: unknown };
 
+const MACHINE_ID = /^[0-9a-f]{32}$/;
+const SERVICE_UNIT = /^[A-Za-z0-9_.@-]{1,128}\.service$/;
+const JOURNAL_SUB_STATES: Record<string, SourceState> = {
+  running: "running",
+  exited: "exited",
+  dead: "inactive",
+  failed: "failed",
+  activating: "activating",
+  deactivating: "deactivating",
+  reloading: "reloading",
+};
+const JOURNAL_ACTIVE_STATES: Record<string, SourceState> = {
+  active: "active",
+  inactive: "inactive",
+  failed: "failed",
+  activating: "activating",
+  deactivating: "deactivating",
+  reloading: "reloading",
+};
+
 /** Lists containers (running and stopped) the invoking user can see. Metadata only. */
-export async function scanDocker(socket: string): Promise<Scan> {
+export async function scanDocker(socket: string): Promise<{ docker: KindCoverage; sources: Candidate[] }> {
   try {
     const info = await engineGetJson<EngineInfo>(socket, "/info");
     const engine = typeof info.ID === "string" && ENGINE_ID.test(info.ID) ? info.ID : null;
@@ -114,6 +138,122 @@ export async function scanDocker(socket: string): Promise<Scan> {
     if (!(error instanceof EngineError)) throw error;
     return { docker: { status: "unavailable", reason: error.reason, detail: error.message }, sources: [] };
   }
+}
+
+async function runCommand(cmd: string, args: string[], timeoutMs = 5_000): Promise<{ code: number; stdout: string; stderr: string } | null> {
+  try {
+    const out = await new Deno.Command(cmd, {
+      args,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+      signal: AbortSignal.timeout(timeoutMs),
+    }).output();
+    return {
+      code: out.code,
+      stdout: new TextDecoder().decode(out.stdout),
+      stderr: new TextDecoder().decode(out.stderr),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function readMachineId(): Promise<string | null> {
+  let path = Deno.env.get("SERVOMON_MACHINE_ID_FILE");
+  if (!path) {
+    try {
+      const envRaw = await Deno.readTextFile(".env");
+      const match = /^SERVOMON_MACHINE_ID_FILE\s*=\s*(.+)$/m.exec(envRaw);
+      if (match) path = match[1].trim();
+    } catch {
+      // use default
+    }
+  }
+  try {
+    const id = (await Deno.readTextFile(path || "/etc/machine-id")).trim().toLowerCase();
+    return MACHINE_ID.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Lists loaded, transient and installed/inactive system service units plus
+ * kernel where readable. Templates (`foo@.service`) are excluded; concrete
+ * instances (`foo@bar.service`) are kept.
+ */
+export async function scanJournal(): Promise<{ journal: KindCoverage; sources: Candidate[] }> {
+  const machineId = await readMachineId();
+  if (!machineId) {
+    return { journal: { status: "unavailable", reason: "missing", detail: "no /etc/machine-id found" }, sources: [] };
+  }
+  const [loaded, files, probe] = await Promise.all([
+    runCommand("systemctl", ["list-units", "--all", "--type=service", "--plain", "--no-legend", "--no-pager"]),
+    runCommand("systemctl", ["list-unit-files", "--type=service", "--plain", "--no-legend", "--no-pager"]),
+    runCommand("journalctl", ["--system", "-n", "0", "--show-cursor", "--no-pager"]),
+  ]);
+  const units = new Map<string, SourceState>();
+  if (loaded && loaded.code === 0) {
+    for (const line of loaded.stdout.split("\n")) {
+      const parts = line.trim().split(/\s+/);
+      const [unit, load, active, sub] = parts;
+      if (!unit || !SERVICE_UNIT.test(unit) || unit.endsWith("@.service") || load === "not-found" || load === "masked") continue;
+      units.set(unit, JOURNAL_SUB_STATES[sub] ?? JOURNAL_ACTIVE_STATES[active] ?? "unknown");
+    }
+  }
+  if (files && files.code === 0 && loaded && loaded.code === 0) {
+    for (const line of files.stdout.split("\n")) {
+      const [unit, fileState] = line.trim().split(/\s+/);
+      if (!unit || !SERVICE_UNIT.test(unit) || unit.endsWith("@.service")) continue;
+      if (fileState === "masked" || fileState === "masked-runtime" || fileState === "alias") continue;
+      if (!units.has(unit)) units.set(unit, "inactive");
+    }
+  }
+  const probeText = `${probe?.stdout ?? ""}\n${probe?.stderr ?? ""}`;
+  const probeDenied = !probe ? false : /permission denied|insufficient permissions/i.test(probeText);
+  const probeMissing = !probe || /no journal files were found/i.test(probeText);
+  const journalReadable = Boolean(probe && probe.code === 0 && !probeDenied && !probeMissing);
+  if (journalReadable) {
+    const kprobe = await runCommand("journalctl", ["--system", "-k", "-n", "0", "--show-cursor", "--no-pager"]);
+    const ktext = `${kprobe?.stdout ?? ""}\n${kprobe?.stderr ?? ""}`;
+    if (kprobe && kprobe.code === 0 && !/permission denied|insufficient permissions|no journal files were found/i.test(ktext)) {
+      units.set("kernel", "active");
+    }
+  }
+  if (!units.size) {
+    if (probeDenied) {
+      return { journal: { status: "unavailable", reason: "denied", detail: "permission denied reading system journal" }, sources: [] };
+    }
+    if (!loaded || loaded.code !== 0) {
+      const detail = loaded?.stderr.trim().split("\n")[0] || "systemd is not running on this host";
+      const reason: EngineFailure = /permission denied|access denied/i.test(detail) ? "denied" : "missing";
+      return { journal: { status: "unavailable", reason, detail }, sources: [] };
+    }
+  }
+  const sources: Candidate[] = [...units.entries()].map(([target, state]) => ({
+    id: journalSourceId(machineId, target),
+    kind: "journal",
+    name: displayName(target),
+    state,
+    engine: machineId,
+    containerId: target,
+  }));
+  sources.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  if (probeDenied) {
+    return {
+      journal: { status: "unavailable", reason: "denied", detail: "permission denied reading system journal" },
+      sources,
+    };
+  }
+  return { journal: { status: "ok" }, sources };
+}
+
+export async function scanAll(socket: string): Promise<Scan> {
+  const [d, j] = await Promise.all([scanDocker(socket), scanJournal()]);
+  const sources = [...d.sources, ...j.sources];
+  sources.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  return { docker: d.docker, journal: j.journal, sources };
 }
 
 export function emptyPolicy(): Policy {
@@ -191,12 +331,17 @@ export async function applyChanges(
     const current = new Map<string, Candidate>();
     if (widening.length) {
       const scan = await rescan();
-      if (scan.docker.status !== "ok") throw new PolicyConflict(`cannot re-check Docker sources: ${scan.docker.detail}`);
+      if (widening.some((c) => c.kind === "docker") && scan.docker.status !== "ok") {
+        throw new PolicyConflict(`cannot re-check Docker sources: ${scan.docker.detail}`);
+      }
+      if (widening.some((c) => c.kind === "journal") && scan.journal.status !== "ok" && !scan.sources.some((s) => s.kind === "journal")) {
+        throw new PolicyConflict(`cannot re-check journal sources: ${scan.journal.detail}`);
+      }
       for (const source of scan.sources) current.set(source.id, source);
     }
     for (const change of widening) {
       if (!current.has(change.id)) {
-        throw new PolicyConflict(`${change.name} (${change.id}) is no longer on this engine`);
+        throw new PolicyConflict(`${change.name} (${change.id}) is no longer on this ${change.kind === "docker" ? "engine" : "host"}`);
       }
     }
     const now = Date.now();
@@ -260,7 +405,10 @@ export type CaptureReport = {
  */
 export type InventoryPayload = {
   revision: number;
-  coverage: { docker: { status: "ok" } | { status: "unavailable"; reason: EngineFailure } };
+  coverage: {
+    docker: { status: "ok" } | { status: "unavailable"; reason: EngineFailure };
+    journal: { status: "ok" } | { status: "unavailable"; reason: EngineFailure };
+  };
   sources: {
     id: string;
     kind: SourceKind;
@@ -279,11 +427,12 @@ export function inventoryPayload(policy: Policy, scan: Scan, captures: CaptureRe
   for (const [id, entry] of Object.entries(policy.sources)) {
     if (entry.exposure === "hidden") continue;
     const found = current.get(id);
+    const kindCoverage = entry.kind === "journal" ? scan.journal : scan.docker;
     sources.push({
       id,
       kind: entry.kind,
       name: found?.name ?? entry.name,
-      state: found?.state ?? (scan.docker.status === "ok" ? "missing" : "unknown"),
+      state: found?.state ?? (kindCoverage.status === "ok" ? "missing" : "unknown"),
       access: entry.exposure,
       ...(entry.grant ? { grant: entry.grant } : {}),
     });
@@ -292,6 +441,7 @@ export function inventoryPayload(policy: Policy, scan: Scan, captures: CaptureRe
     revision: policy.revision,
     coverage: {
       docker: scan.docker.status === "ok" ? { status: "ok" } : { status: "unavailable", reason: scan.docker.reason },
+      journal: scan.journal.status === "ok" ? { status: "ok" } : { status: "unavailable", reason: scan.journal.reason },
     },
     sources,
     captures,

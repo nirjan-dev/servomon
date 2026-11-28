@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { DOCKER_SOURCE_ID } from "../../utils/logSources";
+import { SOURCE_ID } from "../../utils/logSources";
 import { LogStoreBusy, logStore } from "../../utils/logStore";
 
 // Operator-only (middleware): reads captured entries. A POST so literal
@@ -16,11 +16,11 @@ const SYSTEM = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const bodySchema = z
   .object({
     system: z.string().max(128).regex(SYSTEM),
-    source: z.string().regex(DOCKER_SOURCE_ID).optional(),
+    source: z.string().regex(SOURCE_ID).optional(),
     from: z.number().int().nonnegative().optional(),
     to: z.number().int().nonnegative().optional(),
     severities: z.array(z.enum(["emergency", "alert", "critical", "error", "warning", "notice", "info", "debug", "unknown"])).max(9).optional(),
-    streams: z.array(z.enum(["stdout", "stderr", "tty"])).max(3).optional(),
+    streams: z.array(z.enum(["stdout", "stderr", "tty", "journal", "kernel"])).max(5).optional(),
     text: z.string().max(256).optional(),
     before: z.number().int().positive().optional(),
     after: z.number().int().nonnegative().optional(),

@@ -107,6 +107,8 @@ const streamItems = [
   { label: "stdout", value: "stdout" },
   { label: "stderr", value: "stderr" },
   { label: "TTY", value: "tty" },
+  { label: "Journal", value: "journal" },
+  { label: "Kernel", value: "kernel" },
 ];
 
 const narrowed = computed(() => severities.value.length > 0 || stream.value !== ALL || Boolean(find.value.trim()));

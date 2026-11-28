@@ -14,12 +14,21 @@ const now = useNow();
 const DURATION_LABEL: Record<number, string> = { 15: "15 min", 60: "1 hour", 240: "4 hours" };
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
 
-const REASON: Record<NonNullable<LogCapture["reason"]>, string> = {
-  unsupported: "The container's logging driver can't be read back",
-  missing: "The container no longer exists",
-  denied: "The agent can't read the Docker socket",
-  error: "The agent couldn't read the container's logs",
-};
+const REASON = computed<Record<NonNullable<LogCapture["reason"]>, string>>(() =>
+  props.source.kind === "journal"
+    ? {
+        unsupported: "This journal source can't be read back",
+        missing: "The journal or unit was not found",
+        denied: "The agent can't read the system journal",
+        error: "The agent couldn't read this journal source",
+      }
+    : {
+        unsupported: "The container's logging driver can't be read back",
+        missing: "The container no longer exists",
+        denied: "The agent can't read the Docker socket",
+        error: "The agent couldn't read the container's logs",
+      }
+);
 
 const capture = computed(() => {
   const c = props.source.capture;
@@ -37,8 +46,8 @@ const applied = computed(() => {
   const c = capture.value;
   if (!c) return null;
   if (c.applied === "reading") return { label: "Collecting", color: "success" as const };
-  if (c.applied === "waiting") return { label: "Waiting for container", color: "info" as const };
-  if (c.applied === "failed") return { label: c.reason ? REASON[c.reason] : REASON.error, color: "error" as const };
+  if (c.applied === "waiting") return { label: props.source.kind === "journal" ? "Waiting for journal" : "Waiting for container", color: "info" as const };
+  if (c.applied === "failed") return { label: c.reason ? REASON.value[c.reason] : REASON.value.error, color: "error" as const };
   return { label: "Pending on host", color: "warning" as const };
 });
 

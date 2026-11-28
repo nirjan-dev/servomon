@@ -26,8 +26,15 @@ export type CaptureSession = {
   reason: string | null;
 };
 
-export type LogStream = "stdout" | "stderr" | "tty";
+export type LogStream = "stdout" | "stderr" | "tty" | "journal" | "kernel";
 export type LogSeverity = "emergency" | "alert" | "critical" | "error" | "warning" | "notice" | "info" | "debug" | "unknown";
+
+export type LogRecordMeta = {
+  unit: string | null;
+  boot: string | null;
+  priority: number | null;
+  messageId?: string | null;
+};
 
 export type IngestRecord = {
   time: number | null;
@@ -36,6 +43,7 @@ export type IngestRecord = {
   message: string;
   truncated: boolean;
   bytes: number;
+  meta?: LogRecordMeta | null;
 };
 
 export type LogEntry = {
@@ -47,6 +55,7 @@ export type LogEntry = {
   severity: LogSeverity;
   message: string;
   truncated: boolean;
+  meta?: LogRecordMeta | null;
 };
 
 export type QueryArgs = {
@@ -127,8 +136,15 @@ export const logStore = {
     captures?: { session: string; state: Exclude<AppliedState, "pending">; reason?: string }[];
   }) => request<CaptureSession[]>("syncSessions", args),
   activeSessions: (agentIds: string[]) => request<CaptureSession[]>("activeSessions", { agentIds }),
-  ingest: (args: { agentId: string; batch: string; session: string; source: string; dropped: number; records: IngestRecord[] }) =>
-    request<{ status: "accepted" | "duplicate" | "inactive"; accepted: number }>("ingest", args),
+  ingest: (args: {
+    agentId: string;
+    batch: string;
+    session: string;
+    source: string;
+    dropped: number;
+    gap?: string | null;
+    records: IngestRecord[];
+  }) => request<{ status: "accepted" | "duplicate" | "inactive"; accepted: number }>("ingest", args),
   query: (args: QueryArgs & { scanLimit: number; maxBytes: number }) =>
     request<QueryPage>("query", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
   context: (args: { system: string; around: number; count: number }) =>
