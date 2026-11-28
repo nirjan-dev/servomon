@@ -4,7 +4,7 @@ import fsDriver from "unstorage/drivers/fs";
 // under that directory so test runs (and only test runs) get isolated data.
 // Nitro bakes storage bases as absolute build-time paths, so the test suite
 // cannot isolate storage via cwd alone. Production never sets this variable.
-const MOUNTS = ["metrics", "pushSubs", "serverState", "systemConfigs", "agents", "audit"] as const;
+const MOUNTS = ["metrics", "pushSubs", "serverState", "systemConfigs", "agents", "audit", "logSources"] as const;
 
 export default defineNitroPlugin(async () => {
   const root = process.env.SERVOMON_DATA_DIR;

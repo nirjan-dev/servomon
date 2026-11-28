@@ -10,6 +10,7 @@ const open = ref(false);
 
 const mainItems = computed<NavigationMenuItem[]>(() => [
   { label: "Overview", icon: "i-lucide-layout-grid", to: "/", exact: true },
+  { label: "Logs", icon: "i-lucide-scroll-text", to: "/logs" },
   {
     label: "Agents",
     icon: "i-lucide-key-round",

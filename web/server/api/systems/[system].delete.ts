@@ -1,10 +1,11 @@
 import { deleteSystemData } from "../../utils/metricsStore";
+import { deleteInventory } from "../../utils/logSources";
 import { findAgentBySystem, removeAgent } from "../../utils/agentStore";
 import { closeAgentSockets } from "../ws";
 
 // Operator-only (enforced by middleware). Fully removes a monitored system:
 // revokes its agent enrollment (if any), closes its live sockets, and deletes
-// its metrics, alert config, and liveness state. Idempotent.
+// its metrics, alert config, liveness state and log source inventory. Idempotent.
 const SYSTEM_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 export default defineEventHandler(async (event) => {
@@ -18,5 +19,6 @@ export default defineEventHandler(async (event) => {
     closeAgentSockets(agent.agentId);
   }
   await deleteSystemData(system);
+  await deleteInventory(system);
   return { status: "deleted" as const, system, agentRemoved: !!agent };
 });
