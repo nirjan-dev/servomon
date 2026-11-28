@@ -380,7 +380,11 @@ const statements = {
   activeOfAgent: db.prepare(`SELECT * FROM sessions WHERE agent_id = ? AND ${ACTIVE}`),
   unconfirmedOfAgent: db.prepare("SELECT * FROM sessions WHERE agent_id = ? AND ended_at IS NOT NULL AND stop_confirmed = 0"),
   confirmStop: db.prepare("UPDATE sessions SET stop_confirmed = 1 WHERE id = ?"),
-  expirePastDeadline: db.prepare("UPDATE sessions SET ended_at = until, end_reason = 'expired', stop_confirmed = 1 WHERE agent_id = ? AND ended_at IS NULL AND until IS NOT NULL AND until <= ?"),
+  expirePastDeadline: db.prepare(
+    `UPDATE sessions SET ended_at = until, end_reason = 'expired', stop_confirmed = 1
+     WHERE agent_id = ? AND ended_at IS NULL AND until IS NOT NULL AND until <= ?
+     RETURNING system, agent_id, source, id, lease_until, ended_at`,
+  ),
   latestOfAgent: db.prepare(
     "SELECT * FROM sessions s WHERE agent_id = ? AND started_at = (SELECT max(started_at) FROM sessions WHERE agent_id = s.agent_id AND source = s.source)",
   ),
@@ -572,6 +576,18 @@ function deadlineState(row, now) {
     row.end_reason = "expired";
   }
   return session(row);
+}
+
+function recordLeaseGap(row, to) {
+  if (row.lease_until > 0 && row.lease_until < to) {
+    statements.insertGap.run(row.system, row.agent_id, row.source, row.id, row.lease_until, to, "lease");
+  }
+}
+
+function expireSessions(agentId, now) {
+  for (const row of statements.expirePastDeadline.all(agentId, now)) {
+    recordLeaseGap(row, row.ended_at);
+  }
 }
 
 function admit(a) {
@@ -770,7 +786,7 @@ const ops = {
         const grant = ops.reusableAccess({ ...a, approval: a.grant });
         if (!grant) return { conflict: false, session: null };
       }
-      statements.expirePastDeadline.run(a.agentId, a.now);
+      expireSessions(a.agentId, a.now);
       const active = statements.activeFor.get(a.agentId, a.source, a.now);
       if (active) return { conflict: true, session: session(active) };
       const until = a.durationMs == null ? null : a.now + a.durationMs;
@@ -783,10 +799,11 @@ const ops = {
   /** Ends the source's active session; returns whether there was one. */
   endSession(a) {
     return transaction(() => {
-      statements.expirePastDeadline.run(a.agentId, a.now);
+      expireSessions(a.agentId, a.now);
       const active = statements.activeFor.get(a.agentId, a.source, a.now);
       if (!active) return { ended: false };
       statements.endSession.run(a.now, a.reason, 0, null, active.id);
+      recordLeaseGap(active, a.now);
       return { ended: true };
     });
   },
@@ -802,7 +819,7 @@ const ops = {
     if (statements.retired.get(a.agentId)) return { sessions: [], revoked: [], retired: true };
     admit(a);
     return transaction(() => {
-      statements.expirePastDeadline.run(a.agentId, a.now);
+      expireSessions(a.agentId, a.now);
       const sources = new Map((a.sources ?? []).map((s) => [s.id, s]));
       const grants = new Map(a.grants);
       const reported = a.captures ? new Map(a.captures.map((c) => [c.session, c])) : null;
@@ -870,9 +887,7 @@ const ops = {
           statements.endSession.run(a.now, "revoked", stillRunning ? 0 : 1, null, row.id);
           continue;
         }
-        if (row.lease_until > 0 && row.lease_until < a.now) {
-          statements.insertGap.run(row.system, a.agentId, row.source, row.id, row.lease_until, a.now, "lease");
-        }
+        recordLeaseGap(row, a.now);
         const leaseUntil = row.until == null ? a.now + LEASE_MS : Math.min(row.until, a.now + LEASE_MS);
         const capture = reported ? reported.get(row.id) : undefined;
         const nextApplied = reported ? (capture?.state ?? null) : row.applied;

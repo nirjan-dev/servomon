@@ -409,6 +409,12 @@ function gapText(gap: LogCoverageGap): string {
   if (gap.reason === "cursor") {
     return `Unverifiable cursor continuity at ${timeFormat.format(gap.from)} (bounded catch-up).`;
   }
+  if (gap.reason !== "lease") {
+    return `Coverage interruption reported at ${timeFormat.format(gap.from)} (exact interval unknown).`;
+  }
+  if (gap.from === gap.to) {
+    return `Host reported a lease interruption at ${timeFormat.format(gap.to)} (no backfill; exact interval unknown).`;
+  }
   return `Missed interval ${timeFormat.format(gap.from)}–${timeFormat.format(gap.to)} while the host lease was expired (no backfill).`;
 }
 
