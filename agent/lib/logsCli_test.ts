@@ -195,6 +195,7 @@ Deno.test("the running agent syncs only listed sources' metadata to its own rout
       assertEquals(first.authorization, "Bearer agent-token-for-test");
       assertEquals(first.body, {
         revision: 1,
+        reviewDestination: daemon.serverUrl,
         coverage: { docker: { status: "ok" }, journal: { status: "unavailable", reason: "missing" } },
         sources: [{ id: sourceId(PROXY_ID), kind: "docker", name: "proxy", state: "running", access: "list" }],
         captures: [],
@@ -214,6 +215,7 @@ Deno.test("the running agent syncs only listed sources' metadata to its own rout
       assert(Date.now() - removedAt < 10_000, "a local change syncs within seconds");
       assertEquals(second.body, {
         revision: 2,
+        reviewDestination: daemon.serverUrl,
         coverage: { docker: { status: "unavailable", reason: "denied" }, journal: { status: "unavailable", reason: "missing" } },
         sources: [],
         captures: [],

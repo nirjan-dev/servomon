@@ -17,13 +17,12 @@ import {
 } from "~/composables/useLogSources";
 import { PAGE_CONTENT } from "~/utils/layout";
 
-const { systems, loaded, failed, setCapture } = useLogSources();
+const { systems, loaded, failed, setCapture, refresh } = useLogSources();
 const now = useNow();
 const route = useRoute();
 const router = useRouter();
 
 const UBadge = resolveComponent("UBadge");
-const UButton = resolveComponent("UButton");
 
 // The system scope may live in the URL (`?system=`); free-text search never does.
 const ALL = "all";
@@ -122,8 +121,8 @@ const STATE_COLOR: Record<string, "success" | "warning" | "info" | "neutral" | "
   missing: "error",
 };
 
-// Columns close over the system so each row's capture control targets it.
-const columnsFor = (entry: LogCatalogSystem): TableColumn<LogSource>[] => [
+// Keep columns stable so catalog polling does not remount an open row dialog.
+const columns: TableColumn<LogSource>[] = [
   {
     accessorKey: "name",
     header: "Source",
@@ -154,15 +153,6 @@ const columnsFor = (entry: LogCatalogSystem): TableColumn<LogSource>[] => [
   {
     id: "collection",
     header: "Requested / applied",
-    cell: ({ row }) =>
-      h(LogCaptureControl, {
-        system: entry.system,
-        source: row.original,
-        syncedAt: entry.syncedAt,
-        compact: true,
-        onChange: (selection: CaptureSelection) => setCapture(entry.system, row.original, selection),
-        onReviewReplacement: (targetId: string) => reviewReplacement(entry, row.original, targetId),
-      }),
   },
   {
     accessorKey: "id",
@@ -175,16 +165,6 @@ const columnsFor = (entry: LogCatalogSystem): TableColumn<LogSource>[] => [
   {
     id: "logs",
     header: () => h("span", { class: "sr-only" }, "Logs"),
-    cell: ({ row }) =>
-      h(UButton, {
-        label: "Logs",
-        icon: "i-lucide-scroll-text",
-        color: "neutral",
-        variant: "ghost",
-        size: "sm",
-        to: { path: "/logs/browse", query: { system: entry.system, source: row.original.id } },
-        "aria-label": `Browse logs of ${row.original.name}`,
-      }),
   },
 ];
 </script>
@@ -293,14 +273,37 @@ const columnsFor = (entry: LogCatalogSystem): TableColumn<LogSource>[] => [
           <UTable
             v-else-if="entry.visible.length"
             :data="entry.visible"
-            :columns="columnsFor(entry)"
+            :columns="columns"
             :get-row-id="(row: LogSource) => row.id"
             :ui="{
               th: 'px-2.5 py-2.5 text-xs font-medium text-muted sm:px-4',
               td: 'px-2.5 py-2.5 sm:px-4',
               thead: 'bg-muted/60',
             }"
-          />
+          >
+            <template #collection-cell="{ row }">
+              <LogCaptureControl
+                :system="entry.system"
+                :source="row.original"
+                :synced-at="entry.syncedAt"
+                compact
+                @change="(selection: CaptureSelection) => setCapture(entry.system, row.original, selection)"
+                @review-replacement="(targetId) => reviewReplacement(entry, row.original, targetId)"
+                @access-requested="refresh"
+              />
+            </template>
+            <template #logs-cell="{ row }">
+              <UButton
+                label="Logs"
+                icon="i-lucide-scroll-text"
+                color="neutral"
+                variant="ghost"
+                size="sm"
+                :to="{ path: '/logs/browse', query: { system: entry.system, source: row.original.id } }"
+                :aria-label="`Browse logs of ${row.original.name}`"
+              />
+            </template>
+          </UTable>
         </div>
       </AppPanel>
     </template>

@@ -19,7 +19,7 @@ import { PAGE_CONTENT } from "~/utils/layout";
 // scoped; the find text, severity and stream filters stay in this page.
 const route = useRoute();
 const router = useRouter();
-const { systems, loaded: catalogLoaded, setCapture } = useLogSources();
+const { systems, loaded: catalogLoaded, setCapture, refresh: refreshCatalog } = useLogSources();
 const { entries, older, partial, loading, failed, following, load, loadOlder, setFollowing, context } = useLogEntries();
 const now = useNow();
 const LEASE_MS = 60_000;
@@ -449,6 +449,7 @@ const emptyText = computed(() => {
               :synced-at="catalogEntry?.syncedAt ?? null"
               @change="(selection) => setCapture(system, selectedSource!, selection)"
               @review-replacement="reviewReplacement"
+              @access-requested="refreshCatalog"
             />
             <span v-else-if="sourceFilter === ALL" class="text-sm text-muted">
               Pick a source to start or stop a capture.{{ lastCheckedText }}

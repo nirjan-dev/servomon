@@ -1,7 +1,8 @@
 import { z } from "zod";
+import { canonicalLogDestination } from "../../../shared/lib/logAccess";
 import type { AgentPrincipal } from "./auth";
 import { getAgent, listAgents } from "./agentStore";
-import { type AppliedState, type CaptureMode, type CoverageGap, logStore, type SessionEndReason } from "./logStore";
+import { type AppliedState, type CaptureMode, type CoverageGap, type LogAccessStatus, logStore, type SessionEndReason } from "./logStore";
 
 // Log source catalog: the sources each host's local policy lets Servomon
 // list. Agents replace their system's inventory on every sync; the catalog
@@ -17,6 +18,7 @@ export const JOURNAL_SOURCE_ID = /^journal:[0-9a-f]{32}\/(?:kernel|[A-Za-z0-9_.@
 export const SOURCE_ID = /^(?:docker:[A-Za-z0-9:-]{1,128}\/[0-9a-f]{64}|journal:[0-9a-f]{32}\/(?:kernel|[A-Za-z0-9_.@-]{1,128}(?<!@)\.service))$/;
 const PRINTABLE = /^[^\u0000-\u001f\u007f-\u009f]+$/;
 const GRANT_ID = /^[A-Za-z0-9-]{8,64}$/;
+export const logDestinationSchema = z.string().max(512).refine((value) => canonicalLogDestination(value) === value);
 
 /**
  * Host exposure: `list` publishes metadata only; `timed` permits Debug
@@ -41,12 +43,14 @@ const sourceSchema = z
     access: z.enum(["list", "timed", "capture"]),
     // Identifies one host grant: sharing again creates a new grant, which starts Off.
     grant: z.string().regex(GRANT_ID).optional(),
+    approval: z.string().uuid().optional(),
     replacedBy: z.string().regex(DOCKER_SOURCE_ID).optional(),
   })
   .strict()
   .refine((source) => (source.kind === "docker" ? DOCKER_SOURCE_ID.test(source.id) : JOURNAL_SOURCE_ID.test(source.id)), "source kind matches ID")
   .refine((source) => source.kind === "docker" || source.replacedBy === undefined, "only Docker sources report replacements")
-  .refine((source) => (source.access === "list") === (source.grant === undefined), "capture grants carry a grant ID");
+  .refine((source) => (source.access === "list") === (source.grant === undefined), "capture grants carry a grant ID")
+  .refine((source) => !source.approval || source.access === "list", "review grants originate from list-only sources");
 
 const coverageSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("ok") }).strict(),
@@ -66,6 +70,7 @@ export const inventorySyncSchema = z
   .object({
     /** The host's local policy revision this inventory reflects. */
     revision: z.number().int().nonnegative(),
+    reviewDestination: logDestinationSchema.optional(),
     coverage: z.object({ docker: coverageSchema, journal: coverageSchema.optional() }).strict(),
     sources: z
       .array(sourceSchema)
@@ -73,7 +78,8 @@ export const inventorySyncSchema = z
       .refine((sources) => new Set(sources.map((s) => s.id)).size === sources.length, "duplicate source id"),
     captures: z.array(captureSchema).max(MAX_SYNC_SOURCES).optional(),
   })
-  .strict();
+  .strict()
+  .refine((inventory) => inventory.reviewDestination || !inventory.sources.some((s) => s.approval), "review grants carry a destination");
 
 export type InventorySync = z.infer<typeof inventorySyncSchema>;
 type SyncedSource = InventorySync["sources"][number];
@@ -101,7 +107,10 @@ export type LastCaptureSummary = {
   replacedBy: string | null;
 };
 
-export type CatalogSource = Omit<SyncedSource, "grant"> & {
+export type CatalogSource = Omit<SyncedSource, "grant" | "approval"> & {
+  requestDestination: string | null;
+  requestEnrollment: string | null;
+  accessRequest: LogAccessStatus | null;
   debugMinutes: number[];
   allowAlways: boolean;
   capture: SourceCapture | null;
@@ -138,18 +147,32 @@ export async function saveInventory(agent: AgentPrincipal, inventory: InventoryS
   return syncedAt;
 }
 
+type CurrentSource = SyncedSource & { agentId: string; reviewDestination?: string };
+
 /** The current enrollment's synced source, or null when the system or source is not listed. */
-export async function currentSource(system: string, id: string): Promise<(SyncedSource & { agentId: string }) | null> {
+export async function currentSource(system: string, id: string): Promise<CurrentSource | null> {
   const stored = await storage().getItem(system);
   if (!stored || !(await getAgent(stored.agentId))) return null;
   const source = stored.sources.find((s) => s.id === id);
-  return source ? { ...source, agentId: stored.agentId } : null;
+  return source ? { ...source, agentId: stored.agentId, reviewDestination: stored.reviewDestination } : null;
+}
+
+export function reviewedCaptureGrant(source: CurrentSource): Promise<string | null> {
+  return source.approval && source.reviewDestination
+    ? logStore.reusableAccess({
+        agentId: source.agentId, source: source.id, destination: source.reviewDestination, approval: source.approval,
+      })
+    : Promise.resolve(null);
 }
 
 /** Every enrolled system with its current enrollment's inventory and captures, sorted by system name. */
 export async function listCatalog(): Promise<CatalogSystem[]> {
   const agents = await listAgents();
-  const overlay = await logStore.catalogOverlay(agents.map((a) => ({ agentId: a.agentId, system: a.system })));
+  const [overlay, requests] = await Promise.all([
+    logStore.catalogOverlay(agents.map((a) => ({ agentId: a.agentId, system: a.system }))),
+    logStore.listAccess(agents.map((a) => a.agentId)),
+  ]);
+  const accessOf = new Map(requests.map(({ agentId, ...request }) => [`${agentId} ${request.source}`, request]));
   const captureOf = new Map(overlay.active.map((s) => [`${s.agentId} ${s.source}`, s]));
   const latestOf = new Map(overlay.latest.map((s) => [`${s.agentId} ${s.source}`, s]));
   const replacesOf = new Map<string, string>();
@@ -181,7 +204,11 @@ export async function listCatalog(): Promise<CatalogSystem[]> {
         coverage: stored.coverage,
         sources: stored.sources
           .toSorted((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
-          .map(({ grant: _grant, replacedBy: syncedReplacedBy, ...source }) => {
+          .map(({ grant: _grant, approval, replacedBy: syncedReplacedBy, ...source }) => {
+            const request = accessOf.get(`${agent.agentId} ${source.id}`) ?? null;
+            const canReuse = Boolean(approval && request?.status === "approved-reusable" && request.active &&
+              request.destination === stored.reviewDestination);
+            const access = canReuse ? "capture" : source.access;
             const session = captureOf.get(`${agent.agentId} ${source.id}`);
             const latest = latestOf.get(`${agent.agentId} ${source.id}`);
             const stats = statsOf.get(`${agent.system} ${source.id}`);
@@ -202,8 +229,12 @@ export async function listCatalog(): Promise<CatalogSystem[]> {
             const replaces = replacesOf.get(`${agent.agentId} ${source.id}`) ?? null;
             return {
               ...source,
-              debugMinutes: DEBUG_MINUTES[source.access],
-              allowAlways: ALLOW_ALWAYS[source.access],
+              access,
+              requestDestination: source.access === "list" ? stored.reviewDestination ?? null : null,
+              requestEnrollment: source.access === "list" && stored.reviewDestination ? agent.agentId : null,
+              accessRequest: request,
+              debugMinutes: DEBUG_MINUTES[access],
+              allowAlways: ALLOW_ALWAYS[access],
               capture: session
                 ? {
                     session: session.session,

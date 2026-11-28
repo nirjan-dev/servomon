@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { authenticate } from "../../utils/auth";
-import { ALLOW_ALWAYS, currentSource, DEBUG_MINUTES, SOURCE_ID } from "../../utils/logSources";
+import { ALLOW_ALWAYS, currentSource, DEBUG_MINUTES, reviewedCaptureGrant, SOURCE_ID } from "../../utils/logSources";
 import { logStore } from "../../utils/logStore";
 
 // Operator-only (middleware, CSRF-checked): sets a source's capture mode.
@@ -38,9 +38,13 @@ export default defineEventHandler(async (event) => {
     if (ended) await audit({ event: "log-capture-stopped", actor, system, source: id });
     return { capture: null };
   }
+  const reviewedGrant = await reviewedCaptureGrant(source);
+  const grant = source.grant ?? reviewedGrant;
+  const access = reviewedGrant ? "capture" : source.access;
+  const review = reviewedGrant ? { reviewed: true as const, destination: source.reviewDestination } : {};
 
   if (parsed.data.mode === "always") {
-    if (!source.grant || !ALLOW_ALWAYS[source.access]) {
+    if (!grant || !ALLOW_ALWAYS[access]) {
       await audit({ event: "log-capture-rejected", reason: "host-grant", actor, system, source: id, mode: "always" });
       throw createError({ statusCode: 403, statusMessage: "The host grant does not allow Always capture" });
     }
@@ -50,18 +54,20 @@ export default defineEventHandler(async (event) => {
       system,
       source: id,
       name: source.name,
-      grant: source.grant,
+      grant,
+      ...review,
       mode: "always",
       durationMs: null,
     });
     if (started.conflict) throw createError({ statusCode: 409, statusMessage: "This source is already being captured" });
+    if (!started.session) throw createError({ statusCode: 403, statusMessage: "The host revoked this grant" });
     await audit({ event: "log-capture-started", actor, system, source: id, mode: "always" });
     const { session, mode, startedAt, until, applied, reason } = started.session;
     return { capture: { session, mode, startedAt, until, applied, reason } };
   }
 
   const { minutes } = parsed.data;
-  if (!source.grant || !DEBUG_MINUTES[source.access].includes(minutes)) {
+  if (!grant || !DEBUG_MINUTES[access].includes(minutes)) {
     await audit({ event: "log-capture-rejected", reason: "host-grant", actor, system, source: id, minutes });
     throw createError({ statusCode: 403, statusMessage: "The host grant does not allow this capture" });
   }
@@ -71,11 +77,13 @@ export default defineEventHandler(async (event) => {
     system,
     source: id,
     name: source.name,
-    grant: source.grant,
+    grant,
+    ...review,
     mode: "debug",
     durationMs: minutes * 60_000,
   });
   if (started.conflict) throw createError({ statusCode: 409, statusMessage: "This source is already being captured" });
+  if (!started.session) throw createError({ statusCode: 403, statusMessage: "The host revoked this grant" });
   await audit({ event: "log-capture-started", actor, system, source: id, mode: "debug", minutes });
   const { session, mode, startedAt, until, applied, reason } = started.session;
   return { capture: { session, mode, startedAt, until, applied, reason } };

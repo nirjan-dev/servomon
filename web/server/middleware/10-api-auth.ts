@@ -17,6 +17,7 @@ const AGENT_AND_OPERATOR: Record<string, string[]> = {
 const AGENT_ONLY: Record<string, string[]> = {
   "/api/logs/sync": ["POST"],
   "/api/logs/batch": ["POST"],
+  "/api/logs/access-review": ["POST"],
 };
 
 if (!process.env.NUXT_BASIC_AUTH_USERS?.trim()) {

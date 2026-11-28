@@ -1,5 +1,6 @@
 import { log } from "../../shared/lib/log.ts";
 import { type CaptureSession, MAX_LEASE_MS, startLogCapture } from "./logCapture.ts";
+import { reviewScope } from "./logReviewScope.ts";
 import { inventoryPayload, type Policy, readPolicy, scanAll, writeSyncState } from "./logSources.ts";
 
 export type LogInventorySyncOptions = {
@@ -35,6 +36,8 @@ const FIRST_RETRY_MS = 5_000;
  * network request, so a local revocation stops reads even while offline.
  */
 export function startLogInventorySync(options: LogInventorySyncOptions): LogInventorySync {
+  const base = options.url.endsWith("/api/logs/sync") ? options.url.slice(0, -"/api/logs/sync".length) : "";
+  const scope = options.batchUrl === `${base}/api/logs/batch` ? reviewScope(base, options.token) : null;
   let client = Deno.createHttpClient({});
   let stopped = false;
   let timer: Parameters<typeof clearTimeout>[0];
@@ -53,6 +56,7 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
     dir: options.dir,
     dockerSocket: options.dockerSocket,
     timeoutMs: options.timeoutMs,
+    reviewScope: scope,
     attentionPositions: () => attentionPositions,
     onChange: () => {
       reportPending = true;
@@ -93,11 +97,12 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
     if (!failures && !reportPending && policy.revision === syncedRevision && now - lastAttemptAt < options.intervalMs) return;
     lastAttemptAt = now;
     reportPending = false;
-    const payload = inventoryPayload(policy, await scanAll(options.dockerSocket), capture.reports());
+    const payload = inventoryPayload(policy, await scanAll(options.dockerSocket), capture.reports(), scope);
     let response: Response;
     try {
       response = await fetch(options.url, {
         method: "POST",
+        redirect: "error",
         headers: { authorization: `Bearer ${options.token}`, "content-type": "application/json" },
         body: JSON.stringify(payload),
         client,
@@ -162,6 +167,8 @@ function isSession(value: unknown): value is CaptureSession {
   const s = value as Partial<CaptureSession> | null;
   return typeof s?.source === "string" && typeof s.session === "string" && typeof s.grant === "string" &&
     typeof s.startedAt === "number" && (typeof s.until === "number" || s.until === null) &&
+    (s.runId === undefined || typeof s.runId === "string") &&
+    (s.runStartedAt === undefined || typeof s.runStartedAt === "number") &&
     (s.mode === undefined || s.mode === "debug" || s.mode === "always") &&
     (s.leaseUntil === undefined || typeof s.leaseUntil === "number");
 }

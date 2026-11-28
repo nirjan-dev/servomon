@@ -1,4 +1,5 @@
 import type { AgentPrincipal } from "../../utils/auth";
+import { auditLogAccess } from "../../utils/logAccess";
 import { inventorySyncSchema, MAX_SYNC_BYTES, saveInventory } from "../../utils/logSources";
 import { logStore } from "../../utils/logStore";
 
@@ -28,13 +29,15 @@ export default defineEventHandler(async (event) => {
 
   const syncedAt = await saveInventory(agent, parsed.data);
   if (syncedAt === null) throw createError({ statusCode: 401, statusMessage: "Authentication required" });
-  const sessions = await logStore.syncSessions({
+  const { sessions, revoked } = await logStore.syncSessions({
     now: syncedAt,
     agentId: agent.agentId,
-    sources: parsed.data.sources.map((s) => ({ id: s.id, name: s.name, state: s.state, access: s.access, replacedBy: s.replacedBy })),
+    sources: parsed.data.sources,
+    reviewDestination: parsed.data.reviewDestination,
     grants: parsed.data.sources.flatMap((s) => (s.grant ? [[s.id, s.grant] as [string, string]] : [])),
     captures: parsed.data.captures,
-  } as Parameters<typeof logStore.syncSessions>[0] & { now: number });
+  });
+  await Promise.all(revoked.map((scope) => auditLogAccess("log-access-revoked", { ...scope, agentId: agent.agentId })));
   setHeader(event, "Cache-Control", "no-store");
   return {
     syncedAt,

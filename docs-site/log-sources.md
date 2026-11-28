@@ -2,7 +2,7 @@
 
 The host decides which log sources Servomon may know about and whether their output may be captured. The dashboard decides when to capture, within that permission. Nothing is shared by default.
 
-Run these commands on the monitored machine as the agent's service user, the account that owns `/opt/servomon-agent` (by default, the account that ran the installer). They don't need `sudo`, a network connection or an enrolled agent, and they never contact the server themselves.
+Run these commands on the monitored machine as the agent's service user, the account that owns `/opt/servomon-agent` (by default, the account that ran the installer). They do not need `sudo`. Only `logs review` requires enrollment and contacts the server.
 
 ```sh
 servomon-agent logs scan                               # list local candidates; shares nothing
@@ -11,6 +11,7 @@ servomon-agent logs share <source-id> --list-only      # list one or more exact 
 servomon-agent logs share <source-id> --timed-only     # also allow Debug sessions of up to 1 hour
 servomon-agent logs share <source-id> --allow-capture  # also allow Debug up to 4 hours and continuous Always capture
 servomon-agent logs remove <source-id>                 # hide them again and stop any capture
+servomon-agent logs review <code>                      # review a dashboard request on the enrolled host
 servomon-agent logs status                             # what this host shares, and the last dashboard sync
 ```
 
@@ -31,9 +32,9 @@ If the user can't read the Docker socket, the scan reports **Docker inventory un
 | **Timed only** (`--timed-only`) | Listed, and operators may capture the source's output in Debug sessions of at most 1 hour each. |
 | **Allow capture** (`--allow-capture`) | Listed, and operators may capture its output in Debug sessions of 15 minutes, 1 hour or 4 hours, or continuously with **Always**. |
 
-Capture permission never starts capture: a newly granted source is **Off** until an operator starts a session. Every change of exposure creates a new grant, so a source shared again starts Off and never resumes an earlier session. Captured output is kept on the server for up to 24 hours, and every operator of the server can read it.
+Directly granting capture permission starts Off. Every change of exposure creates a new grant, so a source shared again starts Off and never resumes an earlier session. Captured output is kept on the server for up to 24 hours, and every operator of the server can read it.
 
-`share` requires the level flag and only accepts sources the current scan finds. `manage` (`list`, `timed`, `capture`, `hide` with row numbers) and `share` show a preview before applying. Changes apply all at once or not at all: if another change was applied since the preview, or a source being shared or widened no longer exists (for example, its container was recreated), nothing changes.
+`share` requires the level flag. New or widened sharing needs an exact source from the current scan; a downgrade can use a stored ID. `manage` (`list`, `timed`, `capture`, `hide` with row numbers) and `share` show a preview before applying. Changes apply all at once or not at all: if another change was applied since the preview, or a source being widened no longer exists (for example, its container was recreated), nothing changes.
 
 `remove` uses the stored source ID, so it works while Docker or the server is unavailable. It stops a running capture of that source on the host within seconds, without waiting for the server. A later scan never brings a removed source back; share it again to list it. Removing a source doesn't delete the container, its own logs or anything Servomon already stored.
 
@@ -43,9 +44,17 @@ The running agent sends the listed sources to the server on its own route, separ
 
 In **Logs › Sources**, each system shows its listed sources with search, kind and access filters, the collection mode and a link to its logs. A system whose agent can't list Docker shows **Docker inventory unavailable · Set up sharing on host**. A system whose agent hasn't reported sources yet (for example, an older agent) says so instead of showing an empty list.
 
+## Requesting access from the dashboard
+
+For a **List only** source, select **Request access** in Sources or Browse. Review the exact source, what would be copied, destination, audience, and retention. Send the request and give its single-use `servomon-agent logs review <code>` command to the owner of the enrolled host. Copy it before closing the dialog; it expires after 10 minutes. No logs are collected while awaiting approval.
+
+On the host, review the local source and deadline in a terminal. **Allow this session** permits one Debug capture at the next check-in, ending within 15 minutes of approval. A stopped or expired session cannot restart. **Allow future captures** permits Debug (up to 4 hours) or Always and starts Off. **Deny** does not change local sharing. Requests and approvals belong only to the exact source, enrollment, and Servomon destination. They do not install anything or broaden the service user's access to Docker or the journal.
+
+To withdraw either reviewed permission while keeping the source listed, run `servomon-agent logs share <source-id> --list-only`; `logs remove <source-id>` also hides it. Both stop local collection without contacting the server. The dashboard records the withdrawal on the next successful sync; any logs already copied remain until retention or explicit purge.
+
 ## Debug and Always capture
 
-On a source the host permits, **Debug** (in **Logs › Sources** and in the Browse header) starts a capture for 15 minutes, 1 hour or 4 hours; **Always** (available only under `--allow-capture`) collects continuously across browser closes and restarts until turned off or the host revokes access. Only modes and durations the grant allows are offered, and the server refuses others. The control shows the requested mode versus what the host applied:
+On a source the host permits, **Debug** (in **Logs › Sources** and in the Browse header) starts a capture for 15 minutes, 1 hour or 4 hours; **Always** (available under `--allow-capture` or **Allow future captures**) collects continuously across browser closes and restarts until turned off or the host revokes access. Only modes and durations the grant allows are offered, and the server refuses others. The control shows the requested mode versus what the host applied:
 
 - **Pending on host**: the agent hasn't picked the session up yet (it checks in every 15 seconds).
 - **Applied: Collecting**, **Applied: Waiting for container**, or **Applied: Waiting for journal**: the agent is reading a source or waiting to reopen its stream.
