@@ -70,6 +70,8 @@ Use the [restricted install](/agent-install#restricted-install-for-protected-log
 
 Docker authorization follows the full container ID on the scanned engine, never a name or replacement. Journal authorization matches only the exact trusted `_SYSTEMD_UNIT`; manager messages about the service, kernel records, adjacent units, and Docker journald copies are excluded. The exporter sends bounded records on a Unix socket authenticated by the collector UID, not access to the upstream socket, raw journal files, or commands. The dashboard may show the last state observed at approval; the applied capture status reports native reader failures.
 
+Direct access on a standard install is different: access to a rootful Docker socket is root-equivalent, and `systemd-journal` membership can expose the whole system journal. Servomon's source grants limit what it collects, not what that OS account can read. Prefer restricted sharing if the collector must not have either broad privilege. Restricted hosts still report host metrics but cannot report container metrics or execute remote actions.
+
 ## Debug and Always capture
 
 On a source the host permits, **Debug** (in **Logs › Sources** and in the Browse header) starts a capture for 15 minutes, 1 hour or 4 hours; **Always** (available under `--allow-capture` or **Allow future captures**) collects continuously across browser closes and restarts until turned off or the host revokes access. Only modes and durations the grant allows are offered, and the server refuses others. The control shows the requested mode versus what the host applied:
@@ -80,11 +82,21 @@ On a source the host permits, **Debug** (in **Logs › Sources** and in the Brow
 - **Capture stopped: container replaced · Review replacement**: an **Always** container was recreated under the same name with a new ID. Collection stops, old history stays with the old ID, and the replacement starts **Off** without inheriting the grant.
 - An error such as *The container's logging driver can't be read back*: the container uses a logging driver (for example `none`) that Docker can't replay.
 
-Capture never reads before the session starts, changes the application, restarts a container, or needs the browser to stay open. Each reader holds a run lease of at most 60 seconds, renewed on sync. If the server becomes unreachable, the agent stops reading by lease expiry and does not backfill the missed interval on reconnect. The dashboard records the coverage gap. **Stop now** ends capture at once at the server and shows **Stop pending on host** until confirmed.
+Capture doesn't need the browser to stay open, change application verbosity or restart a workload. It never backfills before the session starts, and an expired Debug session never restarts on its own. Each reader holds a run lease of at most 60 seconds, renewed on sync. A disconnected host stops reading at lease expiry. **Stop now** fences uploads at the server immediately; **Stop pending on host** means the host hasn't confirmed that stop yet.
+
+Browse shows known gaps after a lease lapses. If an authorized Always or unexpired Debug capture resumes, the missed interval ends at the next successful sync. If the lease already lapsed before Stop or the Debug deadline, the interval ends at Stop or the deadline instead. The gap is not backfilled. These intervals are based on lease times, not proof that everything before the lease expired arrived: an unreachable agent can lose unsent logs even before the lease lapses.
 
 The agent reads stdout and stderr (or the combined TTY stream) through the Docker Engine. For selected service units it collects normal journal context, and for the kernel it collects warnings and worse. Journal capture skips container records from Docker's journald driver to avoid duplicate collection. It starts at the journal tail and resumes from the last acknowledged cursor while its lease remains valid. If rotation invalidates that cursor, the agent marks a gap and tries up to 200 entries from the last 15 minutes, never earlier than the session start. After a lease lapse it follows the live tail instead of using the old cursor.
 
 For either source kind, the agent keeps at most 8 KiB per line (longer lines are marked truncated), redacts well-known credential fields such as `password=` and `Authorization:` headers, and uploads in batches of at most 64 KiB. Arbitrary application output can still contain secrets. Log uploads never count as metric check-ins.
+
+### Keep backup evidence and debug a proxy
+
+1. On the host, use `logs scan` to copy the exact backup unit ID and proxy container ID. On a standard installation with native access, run `servomon-agent logs share BACKUP_ID --allow-capture` and `servomon-agent logs share PROXY_ID --timed-only`. On a restricted installation, use protected review for reusable access to the backup and list the proxy without approving it yet.
+2. In **Logs › Sources**, select **Always** for the backup. Wait for **Applied: Collecting** before relying on it. Closing the dashboard does not stop collection.
+3. Next morning, open **Logs › Browse**, choose the backup unit and a range long enough to include the run (for example, **Last 24 hours**). Open an entry or its surrounding entries to read the context. Retained history remains available even while the host is offline. If journal criticals were collected, **Needs attention** can link back to the evidence.
+4. Open the exact proxy source. With a direct timed-only grant, choose **Debug › Debug for 15 min**; it also offers 1 hour, but not 4 hours or Always. For a list-only protected proxy, request access and have the host owner choose **Allow this session**. The approved run starts at the next check-in; do not grant reusable access if the proxy must remain temporary. Check the applied state and deadline. **Follow** controls only your tab; closing it neither renews nor stops Debug.
+5. To finish early, click **Stop now**. During a disconnect, the dashboard shows **Stop pending on host** until the host checks in; refreshing the tab is not confirmation. If instead the session reaches its deadline, it shows **Debug session expired**. To withdraw permission locally even when the dashboard is unreachable, use `logs share PROXY_ID --list-only` or `logs remove PROXY_ID`. Browse remains the place to check gaps, expiry and retained evidence after reconnecting; a new Debug run needs a deliberate start within a current host grant.
 
 ## Browse
 
@@ -96,9 +108,22 @@ The **Logs** button on a system page opens Browse for that system; the **Logs** 
 
 ## Retention, storage pressure and purging
 
-Browse shows the time range actually retained, charged record bytes, measured log files and recent drops. History is **up to** 24 hours from server receipt. The server retains up to 16 MiB per enrollment and 64 MiB for the fleet. Debug has at most one quarter of both allowances; its oldest records rotate first and Debug cannot evict eligible Always evidence. Always also rotates when it exhausts its allowance.
+Browse shows the time range actually retained, charged record bytes, measured log files and recent drops. The following are built-in limits, not volume quotas or coverage promises.
 
-Log storage pauses new writes before reaching the 96 MiB database ceiling, 128 MiB operating budget or 128 MiB free-space reserve on the shared volume. Browse reports the limit in use and recent refusals; those observations are best effort and do not survive server restarts. Log writes resume automatically when enough space returns. Metrics, login and enrollment do not share the log write gate.
+| Limit | Default |
+|---|---|
+| Age | Up to 24 hours from **server receipt**, with no minimum retained row count. |
+| Charged record bytes | 16 MiB per enrollment and 64 MiB across the server, including record overhead. |
+| Debug | At most 4 MiB per enrollment and 16 MiB across the server, **inside** the limits above. Oldest Debug records rotate first; Debug cannot evict eligible Always evidence. Always also rotates when it exhausts its own allowance. |
+| Host buffering | 8 KiB per line, 64 KiB per batch, and a 1 MiB memory-only queue per agent. Bursts can drop records; there is no log spool on disk. |
+| Log files | 96 MiB SQLite database ceiling and 128 MiB operating budget including WAL and sidecars. |
+| Shared volume | 128 MiB free-space reserve, plus 4 MiB of write headroom. Admission can pause below 132 MiB free. |
+
+If Browse shows **Log storage paused new writes**, check shared free space first. Free unrelated space or grow the volume; don't delete SQLite sidecars or vacuum a nearly full disk. Log writes resume automatically at the next successful check-in. Sustained pressure can prevent lease renewal; if a lease lapses, expect a coverage gap, not backfill. Metrics, login and enrollment use resources outside the log write gate, but still need space on the same filesystem. Server refusal observations are best effort and don't survive a restart; queue drops, quota shedding and rotation are separate effects.
+
+**Small-server sizing check.** On Node 24 with a 1 GiB tmpfs data volume and a 512 MiB server cgroup, an installed agent flooded one Debug source through repeated 4 MiB rotations. The same enrollment's Always backup evidence stayed readable. The reserve refused new log writes at 112.3 MiB free and admitted fresh logs again after space was freed. Peak log files were 5.71 MiB and peak cgroup memory was 91.9 MiB (67.1 MiB before logging). For a 30-row filtered Browse query, p95 rose from 9 ms to 18 ms; p95 age of the newest metric stayed between 5.7 s and 5.8 s.
+
+A separate generated upload workload filled 63.97 MiB of charged Always history across four enrollments. Log files peaked at 69.1 MiB and server memory at 155.4 MiB, within the defaults above. These are sizing checks, not persistent-disk latency benchmarks or coverage guarantees. Keep the defaults initially, start with a few quiet Always sources, and track the oldest retained time, drops and shared volume headroom before expanding.
 
 To erase one source, pick it in **Logs › Browse**, choose **Purge this source's retained history**, and confirm the exact system and source ID. This removes its retained logs and associated attention evidence from Servomon, not other sources, host logs, backups or exports. Purge does not change host grants or capture mode. An active capture resumes with fresh output when the host checks in; use **Stop now** separately to stop future collection.
 
