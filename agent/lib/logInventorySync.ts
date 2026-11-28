@@ -1,5 +1,5 @@
 import { log } from "../../shared/lib/log.ts";
-import { inventoryPayload, readPolicy, scanDocker, writeSyncState } from "./logSources.ts";
+import { inventoryPayload, type Policy, readPolicy, scanDocker, writeSyncState } from "./logSources.ts";
 
 export type LogInventorySyncOptions = {
   /** e.g. `${SERVER_URL}/api/logs/sync`; separate from metric ingestion and the command socket. */
@@ -49,13 +49,20 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
   }
 
   async function sync(): Promise<void> {
-    const policy = await readPolicy(options.dir);
-    // A new local revision goes out at once; failures back off from 5 s up to the heartbeat.
-    const wait = failures
-      ? Math.min(options.intervalMs, FIRST_RETRY_MS * 2 ** (failures - 1))
-      : policy.revision !== syncedRevision ? 0 : options.intervalMs;
-    if (Date.now() - lastAttemptAt < wait) return;
-    lastAttemptAt = Date.now();
+    const now = Date.now();
+    // Failures back off from 5 s up to the heartbeat, including an unreadable policy file.
+    if (failures && now - lastAttemptAt < Math.min(options.intervalMs, FIRST_RETRY_MS * 2 ** (failures - 1))) return;
+    let policy: Policy;
+    try {
+      policy = await readPolicy(options.dir);
+    } catch (error) {
+      lastAttemptAt = now;
+      recordFailure("policy", { error });
+      return;
+    }
+    // A new local revision goes out at once; otherwise sync on the heartbeat.
+    if (!failures && policy.revision === syncedRevision && now - lastAttemptAt < options.intervalMs) return;
+    lastAttemptAt = now;
     const payload = inventoryPayload(policy, await scanDocker(options.dockerSocket));
     let response: Response;
     try {

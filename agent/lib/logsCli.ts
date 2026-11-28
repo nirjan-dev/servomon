@@ -167,7 +167,21 @@ function reject(message: string): number {
   return 1;
 }
 
+/**
+ * Policy changes run as the agent's service user (the install directory's
+ * owner). Any other account, root included, would leave a policy the running
+ * agent cannot read or that the host owner did not delegate.
+ */
+async function foreignUser(ctx: Context): Promise<string | null> {
+  const owner = (await Deno.stat(ctx.dir)).uid;
+  const uid = Deno.uid();
+  if (owner === null || uid === null || owner === uid) return null;
+  return `Run logs changes as the agent's service user (uid ${owner}, owner of ${ctx.dir}), not as uid ${uid}.`;
+}
+
 async function share(ctx: Context, ids: string[], to: Exposure): Promise<number> {
+  const denied = await foreignUser(ctx);
+  if (denied) return reject(denied);
   const [found, policy] = await Promise.all([scanDocker(ctx.socket), readPolicy(ctx.dir)]);
   if (found.docker.status !== "ok") return reject(coverageLine(found.docker, 0));
   const unknown = ids.filter((id) => !found.sources.some((s) => s.id === id));
@@ -188,6 +202,8 @@ async function share(ctx: Context, ids: string[], to: Exposure): Promise<number>
 
 async function remove(ctx: Context, ids: string[]): Promise<number> {
   // Removal uses the stored identity: no scan, so it works while Docker is down.
+  const denied = await foreignUser(ctx);
+  if (denied) return reject(denied);
   const policy = await readPolicy(ctx.dir);
   const unknown = ids.filter((id) => !policy.sources[id]);
   if (unknown.length) return reject(`Never shared from this host: ${unknown.join(", ")}`);
@@ -236,6 +252,8 @@ async function manage(ctx: Context): Promise<number> {
   if (!Deno.stdin.isTerminal()) {
     return reject("logs manage needs an interactive terminal. In scripts use: servomon-agent logs share|remove <source-id>");
   }
+  const denied = await foreignUser(ctx);
+  if (denied) return reject(denied);
   const [found, policy] = await Promise.all([scanDocker(ctx.socket), readPolicy(ctx.dir)]);
   console.log(coverageLine(found.docker, found.sources.length));
   // Sources this host already exposes stay manageable when the engine no longer reports them.
