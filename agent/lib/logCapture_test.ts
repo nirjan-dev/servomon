@@ -467,13 +467,15 @@ Deno.test("a disconnected reader stops when its lease expires and does not backf
     assertEquals((await cli(host, ["share", sourceId(BACKUP_ID), "--allow-capture"])).code, 0);
     const startedAt = Date.now();
     let disconnected = false;
+    let issuedLeaseDeadline = 0;
     const daemon = startDaemon(host, {
+      syncResponseDelayMs: 1_200,
       sessions: (sync) => {
         if (disconnected) throw new Error("server unreachable");
         const grant = grantOf(sync, sourceId(BACKUP_ID));
-        const now = Date.now();
+        issuedLeaseDeadline = Date.now() + 3_000;
         return grant
-          ? [{ source: sourceId(BACKUP_ID), session: SESSION, grant, mode: "always" as const, startedAt, until: null, leaseUntil: now + 3_000 }]
+          ? [{ source: sourceId(BACKUP_ID), session: SESSION, grant, mode: "always" as const, startedAt, until: null, leaseUntil: issuedLeaseDeadline }]
           : [];
       },
       batchStatus: () => (disconnected ? 503 : 200),
@@ -487,6 +489,7 @@ Deno.test("a disconnected reader stops when its lease expires and does not backf
       // Disconnect the server: the lease expires in 3 s and the reader must close.
       disconnected = true;
       await daemon.waitFor(() => host.engine.openLogStreams(BACKUP_ID) === 0, "reader stops at lease expiry", 8_000);
+      assert(Date.now() <= issuedLeaseDeadline + 400, "network delay must not extend the host's lease");
       await host.engine.emit(BACKUP_ID, "stdout", ["during disconnect\n"], nsAt(Date.now()));
 
       // Reconnect: the server renews the Always lease; the agent reopens from now without backfilling the gap.

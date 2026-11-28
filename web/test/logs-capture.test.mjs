@@ -202,6 +202,37 @@ test("Stop now rejects the next upload at once; the session also ends at its dea
   assert.deepEqual(messages, ["in time"]);
 });
 
+test("a missed lease interval remains visible when Debug stops or expires offline", async () => {
+  const sources = [source("a", "stopped proxy"), source("b", "expired proxy")];
+  const agent = await host("cap-ended-gap", sources);
+  await startDebug(agent, sources, sourceId("a"));
+  await startDebug(agent, sources, sourceId("b"));
+  const lastSync = await sync(agent.token, inventory(sources));
+  const stopped = lastSync.body.sessions.find((s) => s.source === sourceId("a"));
+  const expired = lastSync.body.sessions.find((s) => s.source === sourceId("b"));
+  await server.advanceClock(2 * MIN);
+  const off = await setMode({ system: agent.system, source: stopped.source, mode: "off" });
+  assert.equal(off.status, 200);
+  const afterStop = await catalogSource(agent.system, stopped.source);
+  assert.equal(afterStop.stopPending, true);
+  assert.deepEqual(afterStop.gaps, [{
+    session: stopped.session, reason: "lease", from: stopped.leaseUntil, to: afterStop.lastCapture.endedAt,
+  }]);
+
+  await server.advanceClock(15 * MIN);
+  const reconnect = await sync(agent.token, inventory(sources, { captures: [] }));
+  assert.equal(reconnect.status, 200);
+  assert.deepEqual(reconnect.body.sessions, []);
+  const afterExpiry = await catalogSource(agent.system, expired.source);
+  assert.equal(afterExpiry.lastCapture.endReason, "expired");
+  assert.deepEqual(afterExpiry.gaps, [{
+    session: expired.session, reason: "lease", from: expired.leaseUntil, to: expired.until,
+  }]);
+  assert.equal((await catalogSource(agent.system, stopped.source)).stopPending, false);
+  await sync(agent.token, inventory(sources, { captures: [] }));
+  assert.deepEqual((await catalogSource(agent.system, expired.source)).gaps, afterExpiry.gaps);
+});
+
 test("Always mode runs under allow-capture grants, renews 60 s leases on sync, survives restarts and records disconnect gaps", async () => {
   const sources = [source("a", "backup", "capture")];
   const agent = await host("cap-always", sources);
@@ -232,8 +263,11 @@ test("Always mode runs under allow-capture grants, renews 60 s leases on sync, s
   base = server.base;
   assert.equal((await catalogSource("cap-always", sourceId("a"))).capture.mode, "always");
 
-  // Agent goes offline past its 60 s lease: uploads are rejected until it syncs to renew its lease.
-  await server.advanceClock(65_000);
+  // Compress an overnight wait on the server clock. Retained evidence is
+  // readable while the host is still offline, and stale uploads are fenced.
+  await server.advanceClock(8 * 60 * MIN);
+  const overnight = await query({ system: agent.system, source: sourceId("a"), from: 0 });
+  assert.deepEqual(overnight.body.entries.map((entry) => entry.message), ["backup started"]);
   const whileLeaseExpired = await upload(agent.token, {
     batch: batchId(),
     session: session.session,

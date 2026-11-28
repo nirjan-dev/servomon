@@ -350,6 +350,8 @@ export type DaemonOptions = {
   failSyncs?: number;
   /** Sessions the fake server returns on each sync. */
   sessions?: (sync: SyncBody) => CaptureSession[];
+  /** Delay sending the response after the fake server has granted the lease. */
+  syncResponseDelayMs?: number;
   review?: (request: Request) => Response | Promise<Response>;
   attentionPositions?: boolean;
   /** HTTP status for an upload; default 200. Every upload is recorded either way. */
@@ -394,7 +396,13 @@ export function startDaemon(host: Host, options: DaemonOptions = {}): Daemon {
         return new Response(null, { status: 503 });
       }
       syncs.push({ authorization: req.headers.get("authorization"), body });
-      return Response.json({ syncedAt: Date.now(), revision: body.revision, sessions, attentionPositions: options.attentionPositions });
+      const syncedAt = Date.now();
+      if (options.syncResponseDelayMs) {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setTimeout(resolve, options.syncResponseDelayMs);
+        await promise;
+      }
+      return Response.json({ syncedAt, revision: body.revision, sessions, attentionPositions: options.attentionPositions });
     }
     if (path === "/api/logs/batch" && req.method === "POST") {
       const body: BatchBody = await req.json();

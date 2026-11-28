@@ -102,6 +102,7 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
     reportPending = false;
     const payload = inventoryPayload(policy, await scanAll(options.dockerSocket), capture.reports(), scope);
     let response: Response;
+    const sentAt = performance.now();
     try {
       response = await fetch(options.url, {
         method: "POST",
@@ -135,10 +136,13 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
     // Servers without capture send no sessions: nothing to capture.
     const nowAfterSync = Date.now();
     const serverNow = typeof ack.syncedAt === "number" ? ack.syncedAt : nowAfterSync;
+    // The server issued its lease after this request started. Count transit,
+    // parsing and local writes against the lease rather than starting it anew.
+    const localRequestStart = nowAfterSync - Math.ceil(performance.now() - sentAt);
     sessions = Array.isArray(ack.sessions)
       ? ack.sessions.filter(isSession).map((s) => {
           const rawLeaseMs = typeof s.leaseUntil === "number" ? Math.max(0, s.leaseUntil - serverNow) : MAX_LEASE_MS;
-          return { ...s, leaseUntil: nowAfterSync + Math.min(MAX_LEASE_MS, rawLeaseMs) };
+          return { ...s, leaseUntil: localRequestStart + Math.min(MAX_LEASE_MS, rawLeaseMs) };
         })
       : [];
     capture.reconcile(sessions, await readPolicy(options.dir).catch(() => ({ version: 1 as const, revision: -1, sources: {} })), true);
