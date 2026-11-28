@@ -1,7 +1,7 @@
 import { deleteSystemData } from "../../utils/metricsStore";
 import { deleteInventory } from "../../utils/logSources";
 import { logStore } from "../../utils/logStore";
-import { findAgentBySystem, removeAgent } from "../../utils/agentStore";
+import { findAgentBySystem, logEnrollmentOf, removeAgent, withAgentRegistryLock } from "../../utils/agentStore";
 import { closeAgentSockets } from "../ws";
 
 // Operator-only (enforced by middleware). Fully removes a monitored system:
@@ -14,14 +14,16 @@ export default defineEventHandler(async (event) => {
   if (!SYSTEM_PATTERN.test(system)) {
     throw createError({ statusCode: 400, message: "Invalid system name" });
   }
-  const agent = await findAgentBySystem(system);
-  if (agent) {
-    await logStore.removeAgent(agent.agentId);
-    await removeAgent(agent.agentId);
-    closeAgentSockets(agent.agentId);
-  }
-  await deleteSystemData(system);
-  await deleteInventory(system);
-  await logStore.deleteSystem(system);
-  return { status: "deleted" as const, system, agentRemoved: !!agent };
+  return withAgentRegistryLock(async () => {
+    const agent = await findAgentBySystem(system);
+    if (agent) {
+      await logStore.retireEnrollment(logEnrollmentOf(agent));
+      await removeAgent(agent.agentId);
+      closeAgentSockets(agent.agentId);
+    }
+    await deleteSystemData(system);
+    await deleteInventory(system);
+    await logStore.deleteSystem(system);
+    return { status: "deleted" as const, system, agentRemoved: !!agent };
+  });
 });

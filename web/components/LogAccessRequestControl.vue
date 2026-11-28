@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { copiedLogOutput, LOG_AUDIENCE, LOG_RETENTION } from "../../shared/lib/logAccess";
+import { copiedLogOutput, LOG_AUDIENCE, LOG_RETENTION } from "../shared/logAccess";
 import { useNow } from "~/composables/useFreshness";
 import type { LogSource } from "~/composables/useLogSources";
 
@@ -37,7 +37,7 @@ const labels = {
   "approved-session": "Approved: one session",
   "approved-reusable": "Approved: future captures",
 };
-const target = shallowRef<{ system: string; source: string; destination: string; agentId: string; name: string; kind: LogSource["kind"] }>();
+const target = shallowRef<{ system: string; source: string; destination: string; enrollment: string; name: string; kind: LogSource["kind"] }>();
 watch(open, (value) => {
   if (!value) {
     issued.value = null;
@@ -49,7 +49,7 @@ watch(open, (value) => {
   if (source.requestEnrollment && source.requestDestination) {
     target.value = {
       system: props.system, source: source.id, name: source.name, kind: source.kind,
-      agentId: source.requestEnrollment, destination: source.requestDestination,
+      enrollment: source.requestEnrollment, destination: source.requestDestination,
     };
   }
 });
@@ -58,10 +58,10 @@ async function requestAccess() {
   if (!target.value || busy.value) return;
   busy.value = true;
   failure.value = "";
-  const { system, source, destination, agentId } = target.value;
+  const { system, source, destination, enrollment } = target.value;
   try {
     issued.value = await $fetch<{ code: string; expiresAt: number }>("/api/logs/access-requests", {
-      method: "POST", body: { system, source, destination, agentId },
+      method: "POST", body: { system, source, destination, enrollment },
     });
   } catch (error) {
     failure.value = error instanceof Error && "statusMessage" in error ? String(error.statusMessage) : "Could not request access";

@@ -37,6 +37,8 @@ db.exec(`
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
   PRAGMA busy_timeout = 2000;
+  PRAGMA foreign_keys = ON;
+  -- The legacy agent_id columns hold an enrollment key, not the stable agent ID.
   CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL,
@@ -57,6 +59,12 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS sessions_agent ON sessions (agent_id, source);
   CREATE INDEX IF NOT EXISTS sessions_system ON sessions (system, source);
+  CREATE TABLE IF NOT EXISTS capture_drop_epochs (
+    session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    epoch TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    PRIMARY KEY (session, epoch)
+  ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS batches (
     agent_id TEXT NOT NULL,
     id TEXT NOT NULL,
@@ -291,10 +299,10 @@ function checkpoint(usage) {
 const pressureDrops = new Map();
 const PRESSURE_BATCHES = 4096;
 function notePressure(a, row) {
-  const key = `${a.agentId}:${a.batch}`;
+  const key = `${a.enrollment}:${a.batch}`;
   if (pressureDrops.has(key)) return;
   if (pressureDrops.size >= PRESSURE_BATCHES) pressureDrops.delete(pressureDrops.keys().next().value);
-  pressureDrops.set(key, { system: row.system, source: row.source, agentId: a.agentId, count: a.records.length, at: a.now });
+  pressureDrops.set(key, { system: row.system, source: row.source, count: a.records.length, at: a.now });
 }
 
 function pressureBySource(system, floor) {
@@ -316,7 +324,7 @@ const ACTIVE = "ended_at IS NULL AND (until IS NULL OR until > ?)";
 function session(row) {
   return {
     session: row.id,
-    agentId: row.agent_id,
+    enrollment: row.agent_id,
     system: row.system,
     source: row.source,
     name: row.name,
@@ -399,6 +407,9 @@ const statements = {
   insertBatch: db.prepare(
     "INSERT INTO batches (agent_id, id, session, received_at, records, dropped, gap, storage_dropped) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
   ),
+  reportedDrops: db.prepare("SELECT count FROM capture_drop_epochs WHERE session = ? AND epoch = ?"),
+  saveReportedDrops: db.prepare(`INSERT INTO capture_drop_epochs (session, epoch, count) VALUES (?, ?, ?)
+    ON CONFLICT (session, epoch) DO UPDATE SET count = excluded.count`),
   insertGap: db.prepare(
     "INSERT INTO gaps (system, agent_id, source, session, from_at, to_at, reason) VALUES (?, ?, ?, ?, ?, ?, ?)",
   ),
@@ -406,12 +417,14 @@ const statements = {
     "SELECT source, session, from_at, to_at, reason FROM gaps WHERE system = ? AND to_at >= ? ORDER BY from_at DESC LIMIT 200",
   ),
   droppedOfSystem: db.prepare(
-    `SELECT s.source AS source, max(s.name) AS name, sum(b.dropped) AS dropped, sum(b.storage_dropped) AS storage_dropped,
-       max(CASE WHEN b.records > 0 THEN b.received_at END) AS last_batch_at
+    `SELECT s.source AS source, max(s.name) AS name, min(total(b.dropped), ${Number.MAX_SAFE_INTEGER}) AS dropped,
+       sum(b.storage_dropped) AS storage_dropped, max(CASE WHEN b.records > 0 THEN b.received_at END) AS last_batch_at
      FROM batches b JOIN sessions s ON s.id = b.session
      WHERE s.system = ? AND b.received_at >= ? GROUP BY s.source`,
   ),
   sessionById: db.prepare(`SELECT * FROM sessions WHERE id = ? AND agent_id = ? AND source = ? AND ${ACTIVE}`),
+  dropReportSession: db.prepare(`SELECT id, agent_id FROM sessions
+    WHERE id = ? AND agent_id = ? AND (ended_at IS NULL OR ended_at >= ?)`),
   insertRecord: db.prepare(
     `INSERT INTO records (system, agent_id, source, session, received_at, source_time, stream, severity, message, truncated, bytes, meta, capture_mode)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -447,7 +460,6 @@ const statements = {
   expireRetired: db.prepare("DELETE FROM log_retired_enrollments WHERE agent_id IN (SELECT agent_id FROM log_retired_enrollments WHERE retired_at < ? LIMIT ?)"),
   retired: db.prepare("SELECT 1 FROM log_retired_enrollments WHERE agent_id = ?"),
   retire: db.prepare("INSERT OR IGNORE INTO log_retired_enrollments (agent_id, retired_at) VALUES (?, ?)"),
-  retireSessions: db.prepare("UPDATE sessions SET ended_at = ?, end_reason = 'revoked', stop_confirmed = 1 WHERE agent_id = ? AND ended_at IS NULL"),
   knownSource: db.prepare("SELECT 1 FROM sessions WHERE system = ? AND source = ? LIMIT 1"),
   usage: db.prepare("SELECT always_bytes, debug_bytes FROM log_usage WHERE scope = ?"),
   overAgents: db.prepare(
@@ -464,6 +476,7 @@ const statements = {
   deletePurges: db.prepare("DELETE FROM log_purges WHERE system = ?"),
   purgeRecords: db.prepare("DELETE FROM records WHERE system = ? AND source = ?"),
   purgeBatches: db.prepare("DELETE FROM batches WHERE session IN (SELECT id FROM sessions WHERE system = ? AND source = ?)"),
+  purgeDropEpochs: db.prepare("DELETE FROM capture_drop_epochs WHERE session IN (SELECT id FROM sessions WHERE system = ? AND source = ?)"),
   purgeGaps: db.prepare("DELETE FROM gaps WHERE system = ? AND source = ?"),
   purgeSessions: db.prepare("DELETE FROM sessions WHERE system = ? AND source = ? AND NOT (" + ACTIVE + ")"),
   rotateSession: db.prepare(`UPDATE sessions SET id = ?, run_id = coalesce(run_id, id), read_from = ?,
@@ -545,8 +558,8 @@ function pruneBudget(scope, allowance, mode, incoming, room) {
 function makeRoom(a, row, cutoff, bytes) {
   const aged = Number(statements.expireRecords.run(cutoff, PRUNE_LIMIT).changes);
   if (row.mode === "debug" &&
-      (usageOf(a.agentId).always_bytes + bytes > AGENT_BYTES || usageOf("").always_bytes + bytes > FLEET_BYTES)) return false;
-  const agent = pruneBudget(a.agentId, AGENT_BYTES, row.mode, bytes, PRUNE_LIMIT - aged);
+      (usageOf(a.enrollment).always_bytes + bytes > AGENT_BYTES || usageOf("").always_bytes + bytes > FLEET_BYTES)) return false;
+  const agent = pruneBudget(a.enrollment, AGENT_BYTES, row.mode, bytes, PRUNE_LIMIT - aged);
   if (!agent.fits) return false;
   return pruneBudget("", FLEET_BYTES, row.mode, bytes, PRUNE_LIMIT - aged - agent.records).fits;
 }
@@ -584,8 +597,17 @@ function recordLeaseGap(row, to) {
   }
 }
 
-function expireSessions(agentId, now) {
-  for (const row of statements.expirePastDeadline.all(agentId, now)) {
+function recordReportedDrops(row, { epoch, count }, now) {
+  const previous = statements.reportedDrops.get(row.id, epoch)?.count ?? 0;
+  if (count <= previous) return;
+  statements.saveReportedDrops.run(row.id, epoch, count);
+  // Count drop deltas with the existing batch retention and purge rules.
+  // A drop-only report never advances the last actual batch timestamp.
+  statements.insertBatch.run(row.agent_id, `drop/${randomUUID()}`, row.id, now, 0, count - previous, null, 0);
+}
+
+function expireSessions(enrollment, now) {
+  for (const row of statements.expirePastDeadline.all(enrollment, now)) {
     recordLeaseGap(row, row.ended_at);
   }
 }
@@ -701,11 +723,11 @@ function recordAttention(row, a, record, seq, state) {
   // identities; independent repeated occurrences must all count.
   if (record.position) {
     const position = createHash("sha256").update(record.position).digest("base64url");
-    if (!attention.position.run(a.agentId, row.system, a.source, position, a.now).changes) return;
+    if (!attention.position.run(a.enrollment, row.system, a.source, position, a.now).changes) return;
     state.addedPosition = true;
   }
   const code = rule.startsWith("journal-") ? record.meta?.messageId ?? "" : "";
-  const existing = attention.episode.get(a.agentId, a.source, rule, code);
+  const existing = attention.episode.get(a.enrollment, a.source, rule, code);
   if (existing && a.now - existing.last_seen < ATTENTION_QUIET_MS) {
     attention.repeat.run(a.now, seq, existing.id);
     return;
@@ -720,7 +742,7 @@ function recordAttention(row, a, record, seq, state) {
     : preferences.last_sent !== null && a.now - preferences.last_sent < ATTENTION_QUIET_MS ? "rate-limited"
     : "attempted";
   const { lastInsertRowid: id } = attention.open.run(
-    a.agentId, row.system, a.source, row.name, rule, code, a.now, a.now, seq, seq, notification,
+    a.enrollment, row.system, a.source, row.name, rule, code, a.now, a.now, seq, seq, notification,
   );
   if (notification === "attempted") {
     attention.reserve.run(a.now, row.system);
@@ -736,71 +758,71 @@ const ops = {
   },
 
   createAccess(a) {
-    if (statements.retired.get(a.agentId)) return { status: "retired" };
+    if (statements.retired.get(a.enrollment)) return { status: "retired" };
     return transaction(() => {
-      const row = statements.accessOfSource.get(a.agentId, a.source);
+      const row = statements.accessOfSource.get(a.enrollment, a.source);
       if (row && ["pending", "approved-session", "approved-reusable"].includes(accessState(row, a.now))) return { status: "conflict" };
-      if (statements.pendingOfAgent.get(a.now, a.agentId).count >= 5 ||
+      if (statements.pendingOfAgent.get(a.now, a.enrollment).count >= 5 ||
           statements.pendingAccess.get(a.now).count >= 100 ||
           (!row && statements.accessCount.get().count >= 10_000)) return { status: "limit" };
       const expiresAt = a.now + ACCESS_REQUEST_MS;
-      statements.putAccess.run(a.agentId, a.system, a.source, a.request, a.destination, a.codeHash, expiresAt, a.now);
+      statements.putAccess.run(a.enrollment, a.system, a.source, a.request, a.destination, a.codeHash, expiresAt, a.now);
       return { status: "created", expiresAt };
     });
   },
 
   readAccess(a) {
-    const row = statements.accessByCode.get(a.codeHash, a.agentId);
+    const row = statements.accessByCode.get(a.codeHash, a.enrollment);
     return row ? { ...accessStatus(row, a.now), request: row.request_id, system: row.system } : null;
   },
 
   decideAccess(a) {
     return transaction(() => {
-      const row = statements.accessByCode.get(a.codeHash, a.agentId);
+      const row = statements.accessByCode.get(a.codeHash, a.enrollment);
       if (!row || row.request_id !== a.request || row.expires_at <= a.now) return null;
       const until = a.decision === "session" ? a.now + a.durationMs : null;
       const state = a.decision === "deny" ? "denied" : `approved-${a.decision}`;
-      statements.decideAccess.run(state, until, a.now, a.agentId, row.source);
+      statements.decideAccess.run(state, until, a.now, a.enrollment, row.source);
       return { until, now: a.now };
     });
   },
 
   listAccess(a) {
-    return a.agentIds.flatMap((agentId) => statements.accessOfAgent.all(agentId).map((row) => ({
-      agentId, ...accessStatus(row, a.now),
+    return a.enrollments.flatMap((enrollment) => statements.accessOfAgent.all(enrollment).map((row) => ({
+      enrollment, ...accessStatus(row, a.now),
     })));
   },
 
   reusableAccess(a) {
-    const row = statements.accessOfSource.get(a.agentId, a.source);
+    const row = statements.accessOfSource.get(a.enrollment, a.source);
     return row?.state === "approved-reusable" && row.activated === 1 &&
       row.destination === a.destination && row.request_id === a.approval ? row.request_id : null;
   },
 
   /** Starts a session unless the source already has an active one. */
   startSession(a) {
-    if (statements.retired.get(a.agentId)) return { retired: true };
+    if (statements.retired.get(a.enrollment)) return { retired: true };
     admit(a);
     return transaction(() => {
       if (a.reviewed) {
         const grant = ops.reusableAccess({ ...a, approval: a.grant });
         if (!grant) return { conflict: false, session: null };
       }
-      expireSessions(a.agentId, a.now);
-      const active = statements.activeFor.get(a.agentId, a.source, a.now);
+      expireSessions(a.enrollment, a.now);
+      const active = statements.activeFor.get(a.enrollment, a.source, a.now);
       if (active) return { conflict: true, session: session(active) };
       const until = a.durationMs == null ? null : a.now + a.durationMs;
       const leaseUntil = until == null ? a.now + LEASE_MS : Math.min(until, a.now + LEASE_MS);
-      statements.insertSession.run(a.id, a.agentId, a.system, a.source, a.name, a.grant, a.mode, a.now, until, leaseUntil);
-      return { conflict: false, session: session(statements.activeFor.get(a.agentId, a.source, a.now)) };
+      statements.insertSession.run(a.id, a.enrollment, a.system, a.source, a.name, a.grant, a.mode, a.now, until, leaseUntil);
+      return { conflict: false, session: session(statements.activeFor.get(a.enrollment, a.source, a.now)) };
     });
   },
 
   /** Ends the source's active session; returns whether there was one. */
   endSession(a) {
     return transaction(() => {
-      expireSessions(a.agentId, a.now);
-      const active = statements.activeFor.get(a.agentId, a.source, a.now);
+      expireSessions(a.enrollment, a.now);
+      const active = statements.activeFor.get(a.enrollment, a.source, a.now);
       if (!active) return { ended: false };
       statements.endSession.run(a.now, a.reason, 0, null, active.id);
       recordLeaseGap(active, a.now);
@@ -816,25 +838,33 @@ const ops = {
    * had lapsed before this sync.
    */
   syncSessions(a) {
-    if (statements.retired.get(a.agentId)) return { sessions: [], revoked: [], retired: true };
+    if (statements.retired.get(a.enrollment)) return { sessions: [], revoked: [], retired: true };
     admit(a);
     return transaction(() => {
-      expireSessions(a.agentId, a.now);
+      expireSessions(a.enrollment, a.now);
       const sources = new Map((a.sources ?? []).map((s) => [s.id, s]));
       const grants = new Map(a.grants);
       const reported = a.captures ? new Map(a.captures.map((c) => [c.session, c])) : null;
+      if (reported) {
+        const floor = a.now - a.maxAgeMs;
+        for (const { session, drops } of reported.values()) {
+          if (!drops) continue;
+          const row = statements.dropReportSession.get(session, a.enrollment, floor);
+          if (row) recordReportedDrops(row, drops, a.now);
+        }
+      }
       const reviewed = new Map();
       const ready = [];
       const revoked = [];
       if (a.sources) {
-        for (const row of statements.accessOfAgent.all(a.agentId)) {
+        for (const row of statements.accessOfAgent.all(a.enrollment)) {
           const state = accessState(row, a.now);
           if (state !== "approved-session" && state !== "approved-reusable") continue;
           const source = sources.get(row.source);
           const matches = source?.access === "list" && source.approval === row.request_id && a.reviewDestination === row.destination;
           if (!matches) {
             if (row.activated) {
-              statements.decideAccess.run("revoked", row.until, a.now, a.agentId, row.source);
+              statements.decideAccess.run("revoked", row.until, a.now, a.enrollment, row.source);
               revoked.push({ system: row.system, source: row.source, destination: row.destination, request: row.request_id });
             }
             continue;
@@ -842,22 +872,26 @@ const ops = {
           grants.set(row.source, row.request_id);
           reviewed.set(row.source, state);
           if (row.activated || source.state === "missing" || source.state === "unknown") continue;
-          if (state === "approved-reusable") statements.activateAccess.run(a.agentId, row.source);
+          if (state === "approved-reusable") statements.activateAccess.run(a.enrollment, row.source);
           else ready.push({ row, source });
         }
       }
-      for (const { source, grant_id: grant } of attention.formats.all(a.agentId)) {
-        if (grants.get(source) !== grant) attention.removeFormat.run(a.agentId, source);
+      for (const { source, grant_id: grant } of attention.formats.all(a.enrollment)) {
+        if (grants.get(source) !== grant) attention.removeFormat.run(a.enrollment, source);
       }
 
-      for (const ended of statements.unconfirmedOfAgent.all(a.agentId)) {
-        if (!reported || !reported.has(ended.id)) {
+      for (const ended of statements.unconfirmedOfAgent.all(a.enrollment)) {
+        const capture = reported?.get(ended.id);
+        if (!capture || capture.state === "stopped") {
           statements.confirmStop.run(ended.id);
         }
       }
 
       const active = [];
-      for (const row of statements.activeOfAgent.all(a.agentId, a.now)) {
+      for (const row of statements.activeOfAgent.all(a.enrollment, a.now)) {
+        recordLeaseGap(row, a.now);
+        const capture = reported?.get(row.id);
+        const stillRunning = capture && capture.state !== "stopped";
         const synced = sources.get(row.source);
         const missingOrGone = !synced || synced.state === "missing";
         if (row.mode === "always" && missingOrGone) {
@@ -877,21 +911,17 @@ const ops = {
             }
           }
           const reason = replacement ? "replaced" : grants.get(row.source) === row.grant_id ? "missing" : "revoked";
-          const stillRunning = reported && reported.has(row.id);
           statements.endSession.run(a.now, reason, stillRunning ? 0 : 1, replacement, row.id);
           continue;
         }
         if (grants.get(row.source) !== row.grant_id ||
             (row.mode === "always" && synced?.access !== "capture" && reviewed.get(row.source) !== "approved-reusable")) {
-          const stillRunning = reported && reported.has(row.id);
           statements.endSession.run(a.now, "revoked", stillRunning ? 0 : 1, null, row.id);
           continue;
         }
-        recordLeaseGap(row, a.now);
         const leaseUntil = row.until == null ? a.now + LEASE_MS : Math.min(row.until, a.now + LEASE_MS);
-        const capture = reported ? reported.get(row.id) : undefined;
-        const nextApplied = reported ? (capture?.state ?? null) : row.applied;
-        const nextReason = reported ? (capture?.reason ?? null) : row.applied_reason;
+        const nextApplied = reported ? (stillRunning ? capture.state : null) : row.applied;
+        const nextReason = reported ? (stillRunning ? capture.reason ?? null : null) : row.applied_reason;
         statements.renewLease.run(leaseUntil, nextApplied, nextReason, row.id);
         row.lease_until = leaseUntil;
         row.applied = nextApplied;
@@ -899,22 +929,14 @@ const ops = {
         active.push(session(row));
       }
       for (const { row, source } of ready) {
-        if (statements.activeFor.get(a.agentId, row.source, a.now)) continue;
-        statements.insertSession.run(row.request_id, a.agentId, row.system, row.source, source.name, row.request_id,
+        if (statements.activeFor.get(a.enrollment, row.source, a.now)) continue;
+        statements.insertSession.run(row.request_id, a.enrollment, row.system, row.source, source.name, row.request_id,
           "debug", a.now, row.until, Math.min(row.until, a.now + LEASE_MS));
-        statements.activateAccess.run(a.agentId, row.source);
-        active.push(session(statements.activeFor.get(a.agentId, row.source, a.now)));
+        statements.activateAccess.run(a.enrollment, row.source);
+        active.push(session(statements.activeFor.get(a.enrollment, row.source, a.now)));
       }
       return { sessions: active, revoked };
     });
-  },
-
-  activeSessions(a) {
-    const rows = [];
-    for (const agentId of a.agentIds) {
-      rows.push(...statements.activeOfAgent.all(agentId, a.now));
-    }
-    return rows.map(session);
   },
 
   catalogOverlay(a) {
@@ -924,9 +946,9 @@ const ops = {
     const gaps = [];
     const stats = [];
     const retained = [];
-    for (const { agentId, system } of a.agents) {
-      active.push(...statements.activeOfAgent.all(agentId, a.now).map(session));
-      latest.push(...statements.latestOfAgent.all(agentId).map((row) => deadlineState(row, a.now)));
+    for (const { enrollment, system } of a.agents) {
+      active.push(...statements.activeOfAgent.all(enrollment, a.now).map(session));
+      latest.push(...statements.latestOfAgent.all(enrollment).map((row) => deadlineState(row, a.now)));
       gaps.push(
         ...statements.gapsOfSystem.all(system, floor).map((g) => ({
           system,
@@ -960,16 +982,16 @@ const ops = {
   },
 
   /**
-   * Commits one batch: a batch ID already seen for this agent is
+   * Commits one batch: a batch ID already seen for this enrollment is
    * acknowledged without storing it again; otherwise the session must still
-   * be active for this agent and source.
+   * be active for this enrollment and source.
    */
   ingest(a) {
-    if (statements.retired.get(a.agentId)) return { status: "inactive", accepted: 0 };
+    if (statements.retired.get(a.enrollment)) return { status: "inactive", accepted: 0 };
     // One synchronous worker owns the database. No operation can overtake
     // these checks before the batch/records are committed below.
-    if (statements.batch.get(a.agentId, a.batch)) return { status: "duplicate", accepted: 0 };
-    const row = statements.sessionById.get(a.session, a.agentId, a.source, a.now);
+    if (statements.batch.get(a.enrollment, a.batch)) return { status: "duplicate", accepted: 0 };
+    const row = statements.sessionById.get(a.session, a.enrollment, a.source, a.now);
     if (!row || (row.lease_until > 0 && row.lease_until < a.now)) return { status: "inactive", accepted: 0 };
     try {
       admit(a);
@@ -984,18 +1006,18 @@ const ops = {
         const fits = makeRoom(a, row, a.now - a.maxAgeMs, bytes);
         const accepted = fits ? a.records.length : 0;
         const storageDropped = a.records.length - accepted;
-        statements.insertBatch.run(a.agentId, a.batch, a.session, a.now, accepted, a.dropped, gap, storageDropped);
+        statements.insertBatch.run(a.enrollment, a.batch, a.session, a.now, accepted, a.dropped, gap, storageDropped);
         if (gap) {
-          statements.insertGap.run(row.system, a.agentId, a.source, a.session, a.now, a.now, gap);
+          statements.insertGap.run(row.system, a.enrollment, a.source, a.session, a.now, a.now, gap);
         }
         if (!fits) return { status: "accepted", accepted, storageDropped };
         const triage = {
-          format: a.source.startsWith("docker:") ? attention.format.get(a.agentId, a.source, row.grant_id)?.format : null,
+          format: a.source.startsWith("docker:") ? attention.format.get(a.enrollment, a.source, row.grant_id)?.format : null,
         };
         for (const r of a.records) {
           const inserted = statements.insertRecord.run(
             row.system,
-            a.agentId,
+            a.enrollment,
             a.source,
             a.session,
             a.now,
@@ -1019,7 +1041,7 @@ const ops = {
         }
         return { status: "accepted", accepted, storageDropped, notification };
       });
-      pressureDrops.delete(`${a.agentId}:${a.batch}`);
+      pressureDrops.delete(`${a.enrollment}:${a.batch}`);
       return result;
     } catch (error) {
       if (!error?.pressure && !physicallyFull(error)) throw error;
@@ -1063,20 +1085,20 @@ const ops = {
   attentionSettings(a) {
     return {
       notifications: attention.notifications.get(a.system)?.enabled === 1,
-      formats: attention.formats.all(a.agentId).map(({ source, grant_id, format }) => ({ source, grant: grant_id, format })),
+      formats: attention.formats.all(a.enrollment).map(({ source, grant_id, format }) => ({ source, grant: grant_id, format })),
     };
   },
 
   setAttentionNotifications(a) {
-    if (statements.retired.get(a.agentId)) return false;
+    if (statements.retired.get(a.enrollment)) return false;
     attention.setNotifications.run(a.system, a.enabled ? 1 : 0);
     return true;
   },
 
   setAttentionFormat(a) {
-    if (statements.retired.get(a.agentId)) return false;
-    if (a.format === "off") attention.removeFormat.run(a.agentId, a.source);
-    else attention.setFormat.run(a.agentId, a.system, a.source, a.grant, a.format);
+    if (statements.retired.get(a.enrollment)) return false;
+    if (a.format === "off") attention.removeFormat.run(a.enrollment, a.source);
+    else attention.setFormat.run(a.enrollment, a.system, a.source, a.grant, a.format);
     return true;
   },
 
@@ -1234,6 +1256,7 @@ const ops = {
       const sessions = statements.activeOfSource.all(a.system, a.source, a.now);
       const records = Number(statements.purgeRecords.run(a.system, a.source).changes);
       statements.purgeBatches.run(a.system, a.source);
+      statements.purgeDropEpochs.run(a.system, a.source);
       statements.purgeGaps.run(a.system, a.source);
       statements.purgeSessions.run(a.system, a.source, a.now);
       for (const remove of attention.purgeSource) remove.run(a.system, a.source);
@@ -1248,12 +1271,16 @@ const ops = {
     return result;
   },
 
-  removeAgent(a) {
+  retireEnrollment(a) {
     return transaction(() => {
-      statements.retire.run(a.agentId, a.now);
-      statements.retireSessions.run(a.now, a.agentId);
-      attention.deleteFormatsOfAgent.run(a.agentId);
-      statements.deleteAccessOfAgent.run(a.agentId);
+      statements.retire.run(a.enrollment, a.now);
+      expireSessions(a.enrollment, a.now);
+      for (const row of statements.activeOfAgent.all(a.enrollment, a.now)) {
+        recordLeaseGap(row, a.now);
+        statements.endSession.run(a.now, "revoked", 1, null, row.id);
+      }
+      attention.deleteFormatsOfAgent.run(a.enrollment);
+      statements.deleteAccessOfAgent.run(a.enrollment);
       return null;
     });
   },

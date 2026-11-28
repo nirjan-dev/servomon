@@ -405,19 +405,19 @@ func followJournal(ctx context.Context, g grant, since int64, cursor string, ope
 	if err != nil {
 		return "DENIED"
 	}
-	args := []string{"--follow", "--lines=200", fmt.Sprintf("--since=@%d.%06d", since/1e9, since%1e9/1e3)}
+	position := fmt.Sprintf("--since=@%d.%06d", since/1e9, since%1e9/1e3)
 	if cursor != "-" {
 		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 		anchor, err := metadata(probe, "/usr/bin/journalctl", journalArgs(g, "--lines=1", "--cursor="+cursor)...)
 		cancel()
 		var actual string
 		if err == nil && json.Unmarshal(attributedJournal(anchor, g.Source.ContainerID)["__CURSOR"], &actual) == nil && actual == cursor {
-			args = append(args, "--after-cursor="+cursor)
+			position = "--after-cursor=" + cursor
 		} else if gap() != nil {
 			return ""
 		}
 	}
-	cmd := command(ctx, "/usr/bin/journalctl", journalArgs(g, args...)...)
+	cmd := command(ctx, "/usr/bin/journalctl", journalArgs(g, "--follow", "--lines=200", position)...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil || cmd.Start() != nil {
 		return "ERROR"

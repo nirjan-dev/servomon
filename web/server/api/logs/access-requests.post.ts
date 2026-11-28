@@ -7,7 +7,7 @@ import { logStore } from "../../utils/logStore";
 
 const schema = z.object({
   system: z.string().max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/),
-  agentId: z.string().min(1).max(128),
+  enrollment: z.string().min(1).max(128),
   source: z.string().regex(SOURCE_ID),
   destination: logDestinationSchema,
 }).strict();
@@ -20,16 +20,16 @@ export default defineEventHandler(async (event) => {
   const { system, source, destination } = parsed.data;
   const target = await currentSource(system, source);
   if (!target) throw createError({ statusCode: 404, statusMessage: "Source not listed by this system" });
-  if (target.agentId !== parsed.data.agentId || target.access !== "list" || target.state === "missing" || target.reviewDestination !== destination) {
+  if (target.enrollment !== parsed.data.enrollment || target.access !== "list" || target.state === "missing" || target.reviewDestination !== destination) {
     throw createError({ statusCode: 409, statusMessage: "Source or destination changed; refresh the catalog before requesting access" });
   }
   const code = randomBytes(16).toString("hex");
-  const scope = { system, source, destination, agentId: target.agentId, request: randomUUID() };
-  const result = await logStore.createAccess({ ...scope, codeHash: hashReviewCode(code) });
+  const scope = { system, source, destination, request: randomUUID() };
+  const result = await logStore.createAccess({ ...scope, enrollment: target.enrollment, codeHash: hashReviewCode(code) });
   if (result.status === "retired") throw createError({ statusCode: 404, statusMessage: "Agent not found" });
   if (result.status === "conflict") throw createError({ statusCode: 409, statusMessage: "An access request or grant already exists for this source" });
   if (result.status !== "created") throw createError({ statusCode: 429, statusMessage: "Too many log access requests; try again after a request expires" });
-  await auditLogAccess("log-access-requested", { ...scope, operator: operator.username });
+  await auditLogAccess("log-access-requested", { ...scope, agentId: target.agentId, operator: operator.username });
   setResponseStatus(event, 201);
   return { code, expiresAt: result.expiresAt };
 });

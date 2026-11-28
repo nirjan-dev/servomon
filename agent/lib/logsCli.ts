@@ -2,18 +2,21 @@
 // sources Servomon may list or capture. Only `review` needs enrollment and
 // contacts the server. Protected host-admin operations use a separate executable.
 
-import { REVIEW_CODE } from "../../shared/lib/logAccess.ts";
+import { REVIEW_CODE } from "../../web/shared/logAccess.ts";
 import { resolveDockerSocket } from "./dockerSocket.ts";
 import { reviewLogAccess } from "./logReview.ts";
+import { approvalInScope, directGrantScope, type DirectGrantScope, pendingGrantMatches, type ReviewScope } from "./logReviewScope.ts";
 import { activeProtectedGrant, protectedSnapshots, RESTRICTED_STATE, restrictedProfile } from "./protectedLogs.ts";
 import {
   applyChanges,
   type Candidate,
   changeFor,
+  directGrantInScope,
   type Exposure,
   type ExposureChange,
   exposureOf,
   type KindCoverage,
+  MAX_SESSION_MS,
   type Policy,
   PolicyConflict,
   type PolicyEntry,
@@ -125,7 +128,14 @@ function journalCoverageLine(coverage: KindCoverage, count: number): string {
   return `Journal inventory unavailable: ${coverage.detail}.`;
 }
 
-type Context = { dir: string; socket: string; serverUrl: string | null; token: string | null };
+type Context = {
+  dir: string;
+  socket: string;
+  serverUrl: string | null;
+  token: string | null;
+  scope: ReviewScope | null;
+  directScope: DirectGrantScope;
+};
 
 async function context(): Promise<Context> {
   const dir = agentDir();
@@ -134,11 +144,18 @@ async function context(): Promise<Context> {
   for (const key of ["DOCKER_SOCKET", "DOCKER_HOST", "SERVOMON_MACHINE_ID_FILE"]) {
     if (!Deno.env.get(key) && env[key]) Deno.env.set(key, env[key]);
   }
+  const serverUrl = Deno.env.get("SERVER_URL") || env.SERVER_URL || null;
+  const token = Deno.env.get("AGENT_TOKEN") || env.AGENT_TOKEN || null;
+  const directScope = directGrantScope(serverUrl, token);
+  const { destination, enrollment } = directScope;
+  const scope = destination && enrollment ? { destination, enrollment } : null;
   return {
     dir,
     socket: restrictedProfile() ? "/run/servomon-logs-no-direct-docker.sock" : await resolveDockerSocket(),
-    serverUrl: Deno.env.get("SERVER_URL") || env.SERVER_URL || null,
-    token: Deno.env.get("AGENT_TOKEN") || env.AGENT_TOKEN || null,
+    serverUrl,
+    token,
+    scope,
+    directScope,
   };
 }
 
@@ -193,6 +210,7 @@ function printPreview(ctx: Context, policy: Policy, changes: ExposureChange[]): 
       "Capture starts Off: nothing is read until an operator starts a session. Captured output is stored on the server " +
         "for up to 24 hours and every operator of that server can read it.",
     );
+    if (!ctx.scope) console.log("Capture permission stays pending until the first enrollment at the approved destination.");
   }
   if (changes.some((c) => c.from === "timed" || c.from === "capture" || policy.sources[c.id]?.approval)) {
     console.log("Any running capture of a changed source stops; sharing again never resumes it.");
@@ -204,8 +222,11 @@ function printPreview(ctx: Context, policy: Policy, changes: ExposureChange[]): 
 }
 
 async function apply(ctx: Context, policy: Policy, changes: ExposureChange[]): Promise<number> {
+  if (ctx.serverUrl && !ctx.directScope.destination && changes.some((c) => MAX_SESSION_MS[c.to])) {
+    return reject("Configure a valid Servomon destination before granting capture.");
+  }
   try {
-    const applied = await applyChanges(ctx.dir, policy.revision, changes, () => scanForEdits(ctx.socket));
+    const applied = await applyChanges(ctx.dir, policy.revision, changes, () => scanForEdits(ctx.socket), ctx.directScope);
     console.log(`Applied locally (revision ${applied.revision}). The running agent syncs it to the dashboard.`);
     return 0;
   } catch (error) {
@@ -232,6 +253,13 @@ async function foreignUser(ctx: Context): Promise<string | null> {
   return `Run logs changes as the agent's service user (uid ${owner}, owner of ${ctx.dir}), not as uid ${uid}.`;
 }
 
+function exposureChanges(ctx: Context, entry: PolicyEntry | undefined, to: Exposure): boolean {
+  if ((entry?.exposure ?? "hidden") !== to || entry?.approval) return true;
+  if (!MAX_SESSION_MS[to]) return false;
+  return !entry?.grant || entry.grantScope?.destination !== ctx.directScope.destination ||
+    entry.grantScope?.enrollment !== ctx.directScope.enrollment;
+}
+
 async function share(ctx: Context, ids: string[], to: Exposure): Promise<number> {
   const denied = await foreignUser(ctx);
   if (denied) return reject(denied);
@@ -252,7 +280,7 @@ async function share(ctx: Context, ids: string[], to: Exposure): Promise<number>
     return reject(`Not a source on this host: ${unknown.join(", ")}\nUse the exact Source ID from: servomon-agent logs scan`);
   }
   const changes = ids
-    .filter((id) => exposureOf(policy, id) !== to || policy.sources[id]?.approval)
+    .filter((id) => exposureChanges(ctx, policy.sources[id], to))
     .map((id) => changeFor(candidates.get(id)!, exposureOf(policy, id), to));
   if (!changes.length) {
     console.log("Already shared at that level; nothing to change.");
@@ -349,7 +377,7 @@ async function manage(ctx: Context): Promise<number> {
         ["#", "Exposure", "Name", "Kind", "State", "Source ID"],
         ...shown.map(({ source, number }) => [
           String(number),
-          (edits.has(source.id) ? EXPOSURE_LABEL[edits.get(source.id)!] + " *" : exposureLabel(source.id, policy.sources[source.id])),
+          (edits.has(source.id) ? EXPOSURE_LABEL[edits.get(source.id)!] + " *" : exposureLabel(ctx, source.id, policy.sources[source.id])),
           source.name,
           source.kind,
           source.state,
@@ -394,7 +422,7 @@ async function manage(ctx: Context): Promise<number> {
       for (const n of numbers) {
         const source = rows[n - 1];
         const to = PICKER_VERBS[verb];
-        if (to === exposureOf(policy, source.id) && !policy.sources[source.id]?.approval) edits.delete(source.id);
+        if (!exposureChanges(ctx, policy.sources[source.id], to)) edits.delete(source.id);
         else edits.set(source.id, to);
       }
       render();
@@ -420,11 +448,17 @@ async function manage(ctx: Context): Promise<number> {
   }
 }
 
-function exposureLabel(id: string, entry?: PolicyEntry): string {
-  const approval = entry?.protected && !activeProtectedGrant(id, entry) ? undefined : entry?.approval;
+function exposureLabel(ctx: Context, id: string, entry?: PolicyEntry): string {
+  const approval = entry?.protected && !activeProtectedGrant(id, entry) ? undefined : approvalInScope(entry?.approval, ctx.scope);
   if (approval?.decision === "reusable") return "Approved: future captures";
   if (approval?.decision === "session") {
     return approval.deadline > Date.now() ? `Approved: single session until ${new Date(approval.deadline).toISOString()}` : "List only (approval expired)";
+  }
+  if (entry && MAX_SESSION_MS[entry.exposure] && !directGrantInScope(entry, ctx.scope)) {
+    if (pendingGrantMatches(entry.grantScope, ctx.directScope)) {
+      return `${EXPOSURE_LABEL[entry.exposure]} (pending enrollment)`;
+    }
+    return "List only (capture needs reapproval)";
   }
   return EXPOSURE_LABEL[entry?.exposure ?? "hidden"];
 }
@@ -434,7 +468,7 @@ async function status(ctx: Context): Promise<number> {
   console.log(ctx.serverUrl ? `Server: ${ctx.serverUrl} (${ctx.token ? "enrolled" : "not enrolled"})` : "Server: not configured");
   const entries = Object.entries(policy.sources);
   if (entries.length) {
-    console.log(`\n${table([["Name", "Kind", "Exposure", "Source ID"], ...entries.map(([id, e]) => [e.name, e.kind, exposureLabel(id, e), id])])}\n`);
+    console.log(`\n${table([["Name", "Kind", "Exposure", "Source ID"], ...entries.map(([id, e]) => [e.name, e.kind, exposureLabel(ctx, id, e), id])])}\n`);
   } else {
     console.log("No log sources are shared from this host. Find them with: servomon-agent logs scan");
   }

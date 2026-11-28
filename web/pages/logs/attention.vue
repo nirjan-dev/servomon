@@ -31,13 +31,18 @@ function showReviewed(value: boolean) {
   cursors.value = [undefined];
 }
 let timer: ReturnType<typeof setInterval>;
+function refreshVisiblePage() {
+  if (document.visibilityState === "visible") void refresh();
+}
 onMounted(() => {
   void refresh();
-  timer = setInterval(() => {
-    if (before.value === undefined && document.visibilityState === "visible") void refresh();
-  }, 10_000);
+  timer = setInterval(refreshVisiblePage, 10_000);
+  document.addEventListener("visibilitychange", refreshVisiblePage);
 });
-onUnmounted(() => clearInterval(timer));
+onUnmounted(() => {
+  clearInterval(timer);
+  document.removeEventListener("visibilitychange", refreshVisiblePage);
+});
 
 const heading = ref<HTMLElement>();
 const acknowledging = ref<number | null>(null);

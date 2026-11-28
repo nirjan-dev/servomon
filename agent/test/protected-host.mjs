@@ -44,7 +44,7 @@ const until = async (fn, reason, timeout = 36_000) => {
   } while (Date.now() < deadline)
   throw new Error(reason)
 }
-function startReview(code, next, approveHost = true) {
+function startReview(code, next, approveHost = true, beforeFinish) {
   const child = spawn('docker', ['exec', '-i', host, 'script', '-qefc', `runuser -u ${collector} -- servomon-agent logs review ${code}`, '/dev/null'])
   let log = ''
   let stage = 0
@@ -63,6 +63,7 @@ function startReview(code, next, approveHost = true) {
           assert.ok(!command.includes(code))
           if (approveHost) {
             assert.match(pty(command, 'yes\n'), /authorized locally/)
+            beforeFinish?.()
             child.stdin.write('yes\n')
           } else {
             refuse(() => pty(command, 'no\n'), 'grant cancelled')
@@ -85,7 +86,7 @@ function startReview(code, next, approveHost = true) {
 const server = await startServer()
 let stoppedServer = false
 try {
-  const { token, agentId } = await enrollAgent(server.base, system)
+  const { token } = await enrollAgent(server.base, system)
   const fingerprint = createHash('sha256').update(token).digest('hex')
   const engine = docker('info', '--format', '{{.ID}}')
   const container = (name, marker) => {
@@ -175,8 +176,10 @@ SH
   agent('share', source, '--list-only')
   await until(async () => (await catalog())?.some((row) => row.id === source), 'protected Docker source did not list')
   const request = async (sourceId) => {
+    const enrollment = (await catalog())?.find((row) => row.id === sourceId)?.requestEnrollment
+    assert.ok(enrollment, `missing request enrollment for ${sourceId}`)
     const result = await call(server.base, '/api/logs/access-requests', {
-      method: 'POST', auth: BASIC, json: { system, agentId, source: sourceId, destination: server.base },
+      method: 'POST', auth: BASIC, json: { system, enrollment, source: sourceId, destination: server.base },
     })
     assert.ok(result.status >= 200 && result.status < 300, JSON.stringify(result))
     return result.body.code
@@ -191,6 +194,14 @@ SH
   assert.notEqual(cancelled.status, 0)
   assert.match(cancelled.log, /Review cancelled/)
   assert.equal(run('sh', '-c', `find ${root}/docker -name '*.json' | wc -l`), '0')
+  agent('share', sibling, '--list-only')
+  const stale = await startReview(pendingCode, '1', true, () => {
+    assert.match(sh('docker', ['exec', host, 'runuser', '-u', collector, '--',
+      'servomon-agent', 'logs', 'remove', sibling], { timeout: 5_000 }), /Applied locally/)
+  })
+  assert.notEqual(stale.status, 0, stale.log)
+  assert.match(stale.log, /local policy changed since this preview/)
+  assert.equal(run('sh', '-c', `find ${root}/docker -name '*.json' | wc -l`), '0', 'stale approval left an orphan grant')
   const review = await startReview(pendingCode, '1')
   assert.equal(review.status, 0, review.log)
   assert.match(review.log, /Approved locally/)
@@ -200,7 +211,7 @@ SH
   assert.equal((await control(source, 'always')).status, 403)
 
   const dockerGrant = JSON.parse(run('sh', '-c', `cat ${root}/docker/*.json`))
-  const open = (handle, scope = fingerprint, lease = Date.now() + 10_000) => `OPEN ${handle} ${scope} 0 - ${lease}`
+  const open = (handle, scope = fingerprint, lease = Date.now() + 10_000, cursor = '-') => `OPEN ${handle} ${scope} 0 ${cursor} ${lease}`
   const socketScript = `import socket,sys\ns=socket.socket(socket.AF_UNIX);s.settimeout(4);s.connect(sys.argv[1]);s.sendall((sys.argv[2]+'\\n').encode());print(s.makefile().readline().strip())`
   const readerSocket = '/run/servomon-logs-docker/reader.sock'
   for (const denied of [open(sibling), open(randomUUID()), open(dockerGrant.handle, '0'.repeat(64)), open(dockerGrant.handle, fingerprint, 1)]) {
@@ -243,6 +254,14 @@ SYSLOG_IDENTIFIER=${unit}
 PRIORITY=2
 MESSAGE=protected-sibling-journal-forged-hints
 
+__REALTIME_TIMESTAMP=$((ts+1))
+__MONOTONIC_TIMESTAMP=1002
+_BOOT_ID=$boot
+_MACHINE_ID=${machine}
+_SYSTEMD_UNIT=${unit}
+PRIORITY=2
+MESSAGE=protected-selected-journal-resumed
+
 EOF
     chmod 600 "$base/system.journal"
     journalctl --system --verify
@@ -262,14 +281,38 @@ EOF
   await until(async () => (await catalog())?.find((row) => row.id === journal)?.access === 'capture', 'reusable journal grant did not sync')
   assert.deepEqual(await entries(journal), [])
   assert.equal((await control(journal, 'always')).status, 200)
+  const journalMessages = ['protected-selected-journal', 'protected-selected-journal-resumed']
   const lines = await until(async () => {
     const records = await entries(journal)
-    return records?.length ? records : null
-  }, 'approved journal source did not upload')
-  assert.ok(lines.every((line) => line.message === 'protected-selected-journal' && line.stream === 'journal'), JSON.stringify(lines))
+    return records?.length >= journalMessages.length ? records : null
+  }, 'approved journal source did not upload both records')
+  assert.deepEqual(lines.map(({ message, stream }) => [message, stream]).sort(),
+    journalMessages.map((message) => [message, 'journal']))
   assert.deepEqual(await entries(siblingJournal), [])
   const journalGrant = JSON.parse(run('sh', '-c', `cat ${root}/journal/*.json`))
-  assert.equal(asAgent('python3', '-c', socketScript, '/run/servomon-logs-journal/reader.sock', open(siblingJournal)), 'DENIED')
+  const journalSocket = '/run/servomon-logs-journal/reader.sock'
+  assert.equal(asAgent('python3', '-c', socketScript, journalSocket, open(siblingJournal)), 'DENIED')
+  const readJournal = (cursor, count) => asAgent('python3', '-c',
+    socketScript.replace('print(s.makefile().readline().strip())',
+      'r=s.makefile(); print("\\n".join(r.readline().strip() for _ in range(int(sys.argv[3]))))'),
+    journalSocket, open(journalGrant.handle, fingerprint, Date.now() + 10_000, cursor), String(count)).split('\n')
+  const [initialStatus, anchor, next] = readJournal('-', 3)
+  assert.equal(initialStatus, 'OK')
+  const first = JSON.parse(anchor)
+  const second = JSON.parse(next)
+  assert.equal(first.MESSAGE, journalMessages[0])
+  assert.equal(second.MESSAGE, journalMessages[1])
+  assert.ok(first.__CURSOR)
+  const [resumeStatus, resumed] = readJournal(first.__CURSOR, 2)
+  assert.equal(resumeStatus, 'OK')
+  assert.deepEqual(JSON.parse(resumed), second)
+  const siblingCursor = JSON.parse(run('journalctl', '--system', '--no-pager', '--quiet',
+    '--output=json', '--lines=1', `_SYSTEMD_UNIT=${otherUnit}`)).__CURSOR
+  assert.ok(siblingCursor)
+  const [gap, fallbackStatus, fallback] = readJournal(siblingCursor, 3)
+  assert.equal(gap, 'GAP')
+  assert.equal(fallbackStatus, 'OK')
+  assert.deepEqual(JSON.parse(fallback), first)
   const before = run('stat', '-c', '%u:%g:%a', '/etc/servomon-logs/install.json')
   const executableBefore = run('stat', '-c', '%i', '/opt/servomon-agent/servomon-agent')
   const upgrade = run('env', 'SERVOMON_RELEASE_BASE_URL=/release', 'sh', '/release/install.sh')
@@ -284,7 +327,7 @@ EOF
   await server.stop()
   stoppedServer = true
   pty(`${helper} revoke ${journal}`, 'yes\n')
-  assert.equal(asAgent('python3', '-c', socketScript, '/run/servomon-logs-journal/reader.sock', open(journalGrant.handle)), 'DENIED')
+  assert.equal(asAgent('python3', '-c', socketScript, journalSocket, open(journalGrant.handle)), 'DENIED')
   pty('env SERVOMON_RELEASE_BASE_URL=/release sh /release/install.sh --uninstall', 'yes\n')
   run('sh', '-ceu', `
     useradd --system --user-group fixture-legacy
@@ -305,11 +348,16 @@ EOF
     grep -qx "SupplementaryGroups=$group" "$unit"
     sh /release/install.sh --no-docker-access
     sh /release/install.sh
-    ! grep -q '^SupplementaryGroups=' "$unit"
+    if grep -q '^SupplementaryGroups=' "$unit"; then
+      echo "Docker opt-out unexpectedly left SupplementaryGroups in $unit" >&2
+      exit 1
+    else
+      test "$?" -eq 1
+    fi
     grep -qx 'User=fixture-legacy' "$unit"
   `)
   console.log('PASS: restricted install and upgrade deny broad access; legacy modes preserved')
-  console.log('PASS: cancel/metadata/list/deny, exact Docker and journal uploads, peer/sibling/scope/expiry denial, live and offline revocation')
+  console.log('PASS: cancel/metadata/list/deny, exact Docker and journal uploads, journal cursor resume and gap, peer/sibling/scope/expiry denial, live and offline revocation')
 } catch (error) {
   if (ids.length === 3) for (const file of ['fixture-agent.log', 'fixture-exporter.log', 'fixture-enroll.log']) {
     try { console.error(docker('exec', host, 'tail', '-15', `/tmp/${file}`)) } catch { /* no test log */ }

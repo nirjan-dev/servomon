@@ -1,4 +1,4 @@
-import { getAgent, removeAgent } from "../../utils/agentStore";
+import { getAgent, logEnrollmentOf, removeAgent, withAgentRegistryLock } from "../../utils/agentStore";
 import { logStore } from "../../utils/logStore";
 import { closeAgentSockets } from "../ws";
 
@@ -9,11 +9,12 @@ export default defineEventHandler(async (event) => {
   if (!agentId) {
     throw createError({ statusCode: 400, message: "Missing agent id" });
   }
-  if (!(await getAgent(agentId))) {
-    throw createError({ statusCode: 404, statusMessage: "Agent not found" });
-  }
-  await logStore.removeAgent(agentId);
-  await removeAgent(agentId);
-  closeAgentSockets(agentId);
-  return { status: "removed" as const };
+  return withAgentRegistryLock(async () => {
+    const agent = await getAgent(agentId);
+    if (!agent) throw createError({ statusCode: 404, statusMessage: "Agent not found" });
+    await logStore.retireEnrollment(logEnrollmentOf(agent));
+    await removeAgent(agentId);
+    closeAgentSockets(agentId);
+    return { status: "removed" as const };
+  });
 });

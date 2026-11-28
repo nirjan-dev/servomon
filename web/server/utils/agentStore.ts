@@ -1,4 +1,4 @@
-import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 
 // S1: enrolled agents live in the `agents` storage mount (./data/agents),
 // keyed by agentId. Tokens are stored as scrypt hashes; the plaintext token
@@ -8,12 +8,28 @@ export type AgentRecord = {
   agentId: string;
   system: string;
   tokenHash: string; // "saltHex:derivedHex"
+  logEnrollment?: string;
   fingerprint: string;
   createdAt: number;
   lastSeenAt: number | null;
 };
 
 export type PublicAgent = Omit<AgentRecord, "tokenHash">;
+
+export type AgentEnrollment = { agentId: string; system: string; enrollment: string };
+
+/** Older enrollments already use their agent ID for stored log state. */
+export function logEnrollmentOf(agent: Pick<AgentRecord, "agentId" | "logEnrollment">): string {
+  return agent.logEnrollment ?? agent.agentId;
+}
+
+// Approvals and revocations must not race registry writes or system erasure.
+let registryWrites: Promise<void> = Promise.resolve();
+export function withAgentRegistryLock<T>(work: () => Promise<T>): Promise<T> {
+  const run = registryWrites.then(work);
+  registryWrites = run.then(() => {}, () => {});
+  return run;
+}
 
 function storage() {
   return useStorage<AgentRecord>("agents");
@@ -51,6 +67,14 @@ export async function getAgent(agentId: string): Promise<AgentRecord | null> {
   return (await storage().getItem(agentId)) ?? null;
 }
 
+function matchesEnrollment(record: AgentRecord | null, agent: AgentEnrollment): record is AgentRecord {
+  return record !== null && record.system === agent.system && logEnrollmentOf(record) === agent.enrollment;
+}
+
+export async function isCurrentEnrollment(agent: AgentEnrollment): Promise<boolean> {
+  return matchesEnrollment(await getAgent(agent.agentId), agent);
+}
+
 export async function listAgents(): Promise<PublicAgent[]> {
   const keys = await storage().getKeys();
   const agents: PublicAgent[] = [];
@@ -63,10 +87,8 @@ export async function listAgents(): Promise<PublicAgent[]> {
   return agents.sort((a, b) => a.createdAt - b.createdAt);
 }
 
-export async function removeAgent(agentId: string): Promise<boolean> {
-  if (!(await storage().hasItem(agentId))) return false;
+export async function removeAgent(agentId: string): Promise<void> {
   await storage().removeItem(agentId);
-  return true;
 }
 
 export async function findAgentBySystem(system: string): Promise<AgentRecord | null> {
@@ -78,10 +100,12 @@ export async function findAgentBySystem(system: string): Promise<AgentRecord | n
   return null;
 }
 
-export async function touchAgent(agentId: string): Promise<void> {
-  const record = await storage().getItem(agentId);
-  if (!record) return;
-  await storage().setItem(agentId, { ...record, lastSeenAt: Date.now() });
+export async function touchAgent(agent: AgentEnrollment): Promise<void> {
+  await withAgentRegistryLock(async () => {
+    const record = await getAgent(agent.agentId);
+    if (!matchesEnrollment(record, agent)) return;
+    await storage().setItem(agent.agentId, { ...record, lastSeenAt: Date.now() });
+  });
 }
 
 export async function findAgentByToken(token: string): Promise<AgentRecord | null> {
@@ -111,6 +135,7 @@ export function createAgentRecord(system: string, fingerprint: string): { record
       agentId: newAgentId(),
       system,
       tokenHash: hashToken(token),
+      logEnrollment: `enrollment/${randomUUID()}`,
       fingerprint,
       createdAt: Date.now(),
     },

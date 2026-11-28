@@ -1,7 +1,7 @@
 import { log } from "../../shared/lib/log.ts";
 import { type CaptureSession, MAX_LEASE_MS, startLogCapture } from "./logCapture.ts";
 import { reviewScope } from "./logReviewScope.ts";
-import { inventoryPayload, type Policy, readPolicy, scanAll, writeSyncState } from "./logSources.ts";
+import { bindDirectGrants, inventoryPayload, type Policy, readPolicy, scanAll, writeSyncState } from "./logSources.ts";
 import { restrictedProfile } from "./protectedLogs.ts";
 
 export type LogInventorySyncOptions = {
@@ -52,6 +52,7 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
   let appliedRevision: number | null = null;
   let reportPending = false;
   let attentionPositions = false;
+  let captureDrops = false;
   const capture = startLogCapture({
     url: options.batchUrl,
     token: options.token,
@@ -60,6 +61,7 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
     timeoutMs: options.timeoutMs,
     reviewScope: scope,
     attentionPositions: () => attentionPositions,
+    captureDrops: () => captureDrops,
     onChange: () => {
       reportPending = true;
     },
@@ -81,6 +83,7 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
     let policy: Policy;
     try {
       policy = await readPolicy(options.dir);
+      policy = await bindDirectGrants(options.dir, policy, scope);
     } catch (error) {
       // An unreadable policy grants nothing: stop every capture.
       capture.reconcile([], { version: 1, revision: -1, sources: {} });
@@ -127,9 +130,17 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
       recordFailure("http", { status: response.status });
       return;
     }
-    const ack = await response.json() as { syncedAt?: unknown; revision?: unknown; sessions?: unknown; attentionPositions?: unknown };
+    const ack = await response.json() as {
+      syncedAt?: unknown;
+      revision?: unknown;
+      sessions?: unknown;
+      attentionPositions?: unknown;
+      captureDrops?: unknown;
+    };
     attentionPositions = ack.attentionPositions === true;
+    captureDrops = ack.captureDrops === true;
     if (typeof ack.syncedAt === "number" && ack.revision === payload.revision) {
+      if (captureDrops) capture.acknowledgeReports(payload.captures);
       syncedRevision = payload.revision;
       await writeSyncState(options.dir, { syncedAt: ack.syncedAt, revision: payload.revision });
     }

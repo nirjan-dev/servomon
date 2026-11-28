@@ -5,6 +5,7 @@
 // deadlines and the 24 h age cap are crossed without waiting.
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
+import { request } from "node:http";
 import { BASIC, bearer, call, enrollAgent, startServer } from "./helpers/server.mjs";
 
 const ENGINE = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
@@ -316,11 +317,13 @@ test("a replaced Always container stops capture, marks the replacement for revie
     dropped: 0,
     records: [record("from old container")],
   });
+  await server.advanceClock(2 * MIN);
 
   // Container is recreated with the same name ("backup") and a new container ID; old container is missing.
   const missingOld = source("a", "backup", "capture", { state: "missing" });
   const replacement = source("d", "backup", "list");
   const afterReplace = await sync(agent.token, inventory([missingOld, replacement], { revision: 2 }));
+  assert.equal(afterReplace.status, 200);
   assert.deepEqual(afterReplace.body.sessions, [], "Always capture stops when its container is missing/replaced");
 
   // Late batch for the old container is rejected.
@@ -339,6 +342,9 @@ test("a replaced Always container stops capture, marks the replacement for revie
   assert.equal(oldCatalog.lastCapture?.mode, "always");
   assert.equal(oldCatalog.lastCapture?.endReason, "replaced");
   assert.equal(oldCatalog.replacedBy, sourceId("d"));
+  assert.deepEqual(oldCatalog.gaps, [{
+    session: session.session, reason: "lease", from: session.leaseUntil, to: afterReplace.body.syncedAt,
+  }]);
   assert.equal(newCatalog.capture, null, "replacement starts Off");
   assert.equal(newCatalog.replaces, sourceId("a"));
 });
@@ -346,17 +352,134 @@ test("a replaced Always container stops capture, marks the replacement for revie
 test("a changed or withdrawn host grant ends the session, and a new grant starts Off", async () => {
   const sources = [source("a", "proxy"), source("b", "db")];
   const agent = await host("cap-regrant", sources);
-  const a = await startDebug(agent, sources, sourceId("a"));
-  const b = await startDebug(agent, sources, sourceId("b"));
+  await startDebug(agent, sources, sourceId("a"));
+  await startDebug(agent, sources, sourceId("b"));
+  const { sessions } = (await sync(agent.token, inventory(sources))).body;
+  assert.equal(sessions.length, 2);
+  await server.advanceClock(2 * MIN);
   // The host re-shared proxy (new grant) and narrowed db to list-only.
   const changed = [source("a", "proxy", "timed", { grant: grantFor("a", 2) }), source("b", "db", "list")];
   const res = await sync(agent.token, inventory(changed, { revision: 2 }));
+  assert.equal(res.status, 200);
   assert.deepEqual(res.body.sessions, []);
-  for (const [id, s] of [[sourceId("a"), a], [sourceId("b"), b]]) {
-    assert.equal((await catalogSource("cap-regrant", id)).capture, null);
-    const rejected = await upload(agent.token, { batch: batchId(), session: s.session, source: id, dropped: 0, records: [record("x")] });
+  for (const s of sessions) {
+    const shown = await catalogSource(agent.system, s.source);
+    assert.equal(shown.capture, null);
+    assert.deepEqual(shown.gaps, [{
+      session: s.session, reason: "lease", from: s.leaseUntil, to: res.body.syncedAt,
+    }]);
+    const rejected = await upload(agent.token, { batch: batchId(), session: s.session, source: s.source, dropped: 0, records: [record("x")] });
     assert.equal(rejected.status, 409);
   }
+});
+
+test("reenrollment with a stable agent ID keeps evidence but not capture authority", async () => {
+  const sources = [source("a", "proxy"), source("b", "db", "list")];
+  const old = await host("cap-reenroll", sources);
+  const active = await startDebug(old, sources, sourceId("a"));
+  const body = { batch: batchId(), session: active.session, source: active.source, dropped: 0, records: [record("previous enrollment")] };
+  assert.equal((await upload(old.token, body)).status, 200);
+  const reviewInventory = inventory(sources, { reviewDestination: base });
+  assert.equal((await sync(old.token, reviewInventory)).status, 200);
+  const oldTarget = await catalogSource(old.system, sourceId("b"));
+  const access = (enrollment) => call(base, "/api/logs/access-requests", {
+    method: "POST", auth: BASIC, json: { system: old.system, source: oldTarget.id, destination: base, enrollment },
+  });
+  const pending = await access(oldTarget.requestEnrollment);
+  assert.equal(pending.status, 201);
+  const lastLease = (await sync(old.token, reviewInventory)).body.sessions[0].leaseUntil;
+  await server.advanceClock(2 * MIN);
+  assert.equal((await call(base, `/api/agents/${old.agentId}`, { method: "DELETE", auth: BASIC })).status, 200);
+
+  const fresh = await enrollAgent(base, old.system, old.agentId);
+  assert.equal(fresh.agentId, old.agentId);
+  assert.notEqual(fresh.token, old.token);
+  assert.equal(await catalogSource(fresh.system, active.source), undefined, "old inventory is not current");
+  assert.equal((await sync(old.token, reviewInventory)).status, 401);
+  const synced = await sync(fresh.token, reviewInventory);
+  assert.equal(synced.status, 200);
+  assert.deepEqual(synced.body.sessions, []);
+  assert.equal((await upload(fresh.token, body)).status, 409, "old batch ID is not acknowledged for a new enrollment");
+  assert.equal((await upload(old.token, body)).status, 401);
+  assert.equal((await access(oldTarget.requestEnrollment)).status, 409);
+  assert.equal((await call(base, "/api/logs/access-review", {
+    method: "POST", auth: bearer(fresh.token), json: { code: pending.body.code },
+  })).status, 404);
+  const freshTarget = await catalogSource(fresh.system, oldTarget.id);
+  assert.notEqual(freshTarget.requestEnrollment, oldTarget.requestEnrollment);
+  assert.equal((await access(freshTarget.requestEnrollment)).status, 201);
+
+  const shown = await catalogSource(fresh.system, active.source);
+  assert.equal(shown.capture, null);
+  assert.equal(shown.stopPending, false);
+  assert.equal(shown.retainedEntries, 1);
+  assert.equal(shown.gaps.length, 1);
+  assert.equal(shown.gaps[0].from, lastLease);
+  assert.ok(shown.gaps[0].to > lastLease);
+  const next = await startDebug(fresh, sources, active.source);
+  assert.equal((await upload(fresh.token, { ...body, session: next.session, records: [record("fresh enrollment")] })).status, 200);
+  assert.deepEqual((await query({ system: fresh.system })).body.entries.map(({ message }) => message), [
+    "fresh enrollment", "previous enrollment",
+  ]);
+});
+
+test("quiet capture drops are visible without a batch and sync retries do not double count", async () => {
+  const sources = [source("a", "quiet service", "capture")];
+  const agent = await host("cap-quiet-drops", sources);
+  assert.equal((await setMode({ system: agent.system, source: sourceId("a"), mode: "always" })).status, 200);
+  const initial = await sync(agent.token, inventory(sources));
+  assert.equal(initial.status, 200);
+  assert.equal(initial.body.captureDrops, true);
+  const [active] = initial.body.sessions;
+  const epochA = "10000000-0000-4000-8000-000000000001";
+  const epochB = "10000000-0000-4000-8000-000000000002";
+  const report = (epoch, count, session = active.session) =>
+    sync(agent.token, inventory(sources, { captures: [{ session, state: "reading", drops: { epoch, count } }] }));
+  assert.equal((await report(epochA, 4)).status, 200);
+  assert.equal((await report(epochA, 4)).status, 200);
+  assert.equal((await report(epochA, 2)).status, 200, "late smaller report does not lower the high-water mark");
+  assert.equal((await report(epochA, 6)).status, 200);
+  assert.equal((await report(epochB, 1)).status, 200, "new process epoch starts from zero");
+  assert.equal((await report(epochA, 6)).status, 200, "late prior epoch retry remains idempotent");
+  assert.equal((await report(epochB, 100, "10000000-0000-4000-8000-000000000003")).status, 200);
+
+  const shown = await catalogSource(agent.system, active.source);
+  assert.equal(shown.dropped, 7);
+  assert.equal(shown.lastBatchAt, null);
+  const retained = await call(base, `/api/logs/retained?system=${agent.system}`, { auth: BASIC });
+  assert.equal(retained.status, 200);
+  const [quiet] = retained.body.sources;
+  assert.equal(quiet.source, active.source);
+  assert.equal(quiet.entries, 0);
+  assert.equal(quiet.dropped, 7);
+  assert.deepEqual((await query({ system: agent.system })).body.entries, []);
+
+  // Old agents continue reporting drops with actual log batches.
+  assert.equal((await upload(agent.token, {
+    session: active.session, source: active.source, batch: batchId(), dropped: 2, records: [record("legacy")],
+  })).status, 200);
+  assert.equal((await catalogSource(agent.system, active.source)).dropped, 9);
+
+  const erased = await call(base, "/api/logs/purge", {
+    method: "POST", auth: BASIC, json: { system: agent.system, source: active.source, confirmed: true },
+  });
+  assert.equal(erased.status, 200);
+  const afterPurge = await report(epochA, 8);
+  assert.equal(afterPurge.status, 200);
+  const [fresh] = afterPurge.body.sessions;
+  assert.notEqual(fresh.session, active.session);
+  assert.equal((await catalogSource(agent.system, fresh.source)).dropped, 0, "old reports cannot revive purged drops");
+
+  assert.equal((await setMode({ system: agent.system, source: fresh.source, mode: "off" })).status, 200);
+  assert.equal((await catalogSource(agent.system, fresh.source)).stopPending, true);
+  const stopped = await sync(agent.token, inventory(sources, {
+    captures: [{ session: fresh.session, state: "stopped", drops: { epoch: epochA, count: 1 } }],
+  }));
+  assert.equal(stopped.status, 200);
+  assert.deepEqual(stopped.body.sessions, []);
+  const afterStop = await catalogSource(agent.system, fresh.source);
+  assert.equal(afterStop.dropped, 1, "final drops are visible even after the local reader stops");
+  assert.equal(afterStop.stopPending, false);
 });
 
 test("uploads are agent-only and bound to the agent's own sessions", async () => {
@@ -396,6 +519,31 @@ test("batches are bounded before parsing and records are bounded and validated",
     assert.ok(!JSON.stringify(res.body).includes(secret), `${label}: the error does not echo the message`);
   }
   assert.deepEqual((await query({ system: "cap-bounds" })).body.entries, []);
+});
+
+test("streamed sync and batch limits reject an oversized body before it ends", async () => {
+  const agent = await enrollAgent(base, "cap-chunked-bounds");
+  for (const [route, limit] of [["sync", 512 * 1024], ["batch", 64 * 1024]]) {
+    const status = await new Promise((resolve, reject) => {
+      const upload = request(`${base}/api/logs/${route}`, {
+        method: "POST",
+        headers: { authorization: bearer(agent.token), "content-type": "application/json" },
+      }, (response) => {
+        response.resume();
+        response.once("end", () => {
+          resolve(response.statusCode);
+          upload.destroy();
+        });
+        response.once("error", reject);
+      });
+      upload.once("error", reject);
+      upload.setTimeout(5_000, () => upload.destroy(new Error(`${route} waited for an oversized request to end`)));
+      upload.write(Buffer.alloc(limit, " "));
+      upload.write(" ");
+      // Deliberately omit end(): an unbounded reader cannot finish this request.
+    });
+    assert.equal(status, 413, route);
+  }
 });
 
 test("message text is stored with terminal control sequences neutralized", async () => {

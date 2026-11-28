@@ -48,19 +48,75 @@ Deno.test("--timed-only and --allow-capture grant capture; every share issues a 
 
     const daemon = startDaemon(host);
     try {
-      const first = await daemon.waitForSync((s) => s.body.revision === 1);
+      const first = await daemon.waitForSync((s) => s.body.revision === 2);
       const firstGrant = grantOf(first.body, sourceId(PROXY_ID));
       assertEquals(first.body.sources.map((s) => [s.id, s.access]), [[sourceId(PROXY_ID), "timed"]]);
       assert(firstGrant, "a capture grant carries a grant ID");
 
       assertEquals((await cli(host, ["share", sourceId(PROXY_ID), "--allow-capture"])).code, 0);
-      const second = await daemon.waitForSync((s) => s.body.revision === 2);
+      const second = await daemon.waitForSync((s) => s.body.revision === 4);
       assertEquals(second.body.sources[0].access, "capture");
       assert(grantOf(second.body, sourceId(PROXY_ID)) && grantOf(second.body, sourceId(PROXY_ID)) !== firstGrant);
 
       assertEquals((await cli(host, ["share", sourceId(PROXY_ID), "--list-only"])).code, 0);
-      const third = await daemon.waitForSync((s) => s.body.revision === 3);
+      const third = await daemon.waitForSync((s) => s.body.revision === 5);
       assertEquals(third.body.sources, [{ id: sourceId(PROXY_ID), kind: "docker", name: "proxy", state: "running", access: "list" }]);
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
+Deno.test("offline direct grants bind once; another enrollment or destination needs a new local grant", async () => {
+  await withHost(async (host) => {
+    const id = sourceId(PROXY_ID);
+    await Deno.writeTextFile(`${host.dir}/.env`, "NAME=test-host\n");
+    assertEquals((await cli(host, ["share", id, "--allow-capture"])).code, 0);
+    let grant: string | undefined;
+    const first = startDaemon(host, {
+      sessions: (sync) => {
+        grant = grantOf(sync, id);
+        throw new Error("the first sync never gets an acknowledgement");
+      },
+    });
+    try {
+      await first.waitFor(() => Boolean(grant), "the first enrollment attempts to publish its grant");
+    } finally {
+      await first.stop();
+    }
+
+    for (const options of [{ token: "other-enrollment" }, { token: "other-enrollment", destinationPath: "/other" }]) {
+      const oldGrant = grant!;
+      const daemon = startDaemon(host, {
+        ...options,
+        sessions: () => [{ source: id, session: SESSION, grant: oldGrant, mode: "always", startedAt: Date.now(), until: null }],
+      });
+      try {
+        const synced = await daemon.waitForSync(() => true);
+        assertEquals(synced.body.sources.map((s) => [s.id, s.access, s.grant]), [[id, "list", undefined]]);
+        // Explicitly re-share with the configured scope, using the same exposure level.
+        assertEquals((await cli(host, ["share", id, "--allow-capture"], {
+          SERVER_URL: daemon.serverUrl, AGENT_TOKEN: options.token,
+        })).code, 0);
+        const reapplied = await daemon.waitForSync((s) => Boolean(grantOf(s.body, id)));
+        grant = grantOf(reapplied.body, id);
+        assert(grant !== oldGrant, "reapproval must rotate the old grant");
+        assertEquals(host.engine.logRequests, [], "the server cannot open a reader with the old grant");
+      } finally {
+        await daemon.stop();
+      }
+    }
+  });
+});
+
+Deno.test("an offline grant with a known destination cannot first bind at another destination", async () => {
+  await withHost(async (host) => {
+    const id = sourceId(PROXY_ID);
+    assertEquals((await cli(host, ["share", id, "--timed-only"])).code, 0);
+    const daemon = startDaemon(host, { destinationPath: "/other" });
+    try {
+      const sync = await daemon.waitForSync(() => true);
+      assertEquals(sync.body.sources.map((s) => [s.id, s.access, s.grant]), [[id, "list", undefined]]);
     } finally {
       await daemon.stop();
     }
@@ -372,6 +428,60 @@ Deno.test("Always sessions run only under --allow-capture and never under --time
   });
 });
 
+Deno.test("Debug saturation leaves space for Always and reports a quiet source's only drop through sync", async () => {
+  await withHost(async (host) => {
+    const backupSession = "22222222-2222-4222-8222-222222222222";
+    const quietSession = "33333333-3333-4333-8333-333333333333";
+    assertEquals((await cli(host, ["share", sourceId(PROXY_ID), sourceId(DB_ID), "--timed-only"])).code, 0);
+    assertEquals((await cli(host, ["share", sourceId(BACKUP_ID), "--allow-capture"])).code, 0);
+    const startedAt = Date.now();
+    let blocked = true;
+    let rejectQuiet = true;
+    let unacknowledged: SyncBody["captures"][number]["drops"];
+    const daemon = startDaemon(host, {
+      captureDrops: true,
+      batchStatus: () => blocked ? 503 : 200,
+      sessions: (sync) => {
+        const quietDrop = sync.captures.find((report) => report.session === quietSession)?.drops;
+        if (rejectQuiet && quietDrop) {
+          unacknowledged = quietDrop;
+          throw new Error("sync acknowledgement was lost");
+        }
+        return [
+          ...sessionFor(PROXY_ID, startedAt, 60_000)(sync),
+          ...sessionFor(DB_ID, startedAt, 60_000, quietSession)(sync),
+          ...sessionFor(BACKUP_ID, startedAt, 60_000, backupSession)(sync).map((session) => ({ ...session, mode: "always" as const, until: null })),
+        ];
+      },
+    });
+    try {
+      await waitForStream(host, daemon, PROXY_ID);
+      await waitForStream(host, daemon, DB_ID);
+      await waitForStream(host, daemon, BACKUP_ID);
+      await host.engine.emit(PROXY_ID, "stdout", Array(180).fill(`${"x".repeat(8190)}\n`));
+      await daemon.waitForSync((sync) => sync.body.captures.some((report) => report.session === SESSION && !!report.drops));
+      await host.engine.emit(DB_ID, "stdout", [`${"q".repeat(8190)}\n`]);
+      await host.engine.emit(BACKUP_ID, "stderr", ["level=error backup failed\n"]);
+      await daemon.waitFor(() => !!unacknowledged, "quiet source reports a drop without a batch");
+      assertEquals((await cli(host, ["remove", sourceId(DB_ID)])).code, 0);
+      await daemon.waitFor(() => host.engine.openLogStreams(DB_ID) === 0, "local removal closes the quiet reader");
+      rejectQuiet = false;
+      const synced = await daemon.waitForSync((sync) => sync.body.captures.some((report) => report.session === quietSession && !!report.drops));
+      const quiet = synced.body.captures.find((report) => report.session === quietSession)!;
+      assertEquals(quiet.state, "stopped");
+      assertEquals(quiet.drops, unacknowledged, "retry preserves the drop count and epoch after removal");
+      assertEquals(quiet.drops?.count, 1);
+      assert(/^[0-9a-f-]{36}$/.test(quiet.drops!.epoch));
+      blocked = false;
+      await daemon.waitFor(() => accepted(daemon).some((record) => record.message === "level=error backup failed"), "Always record uses reserved queue");
+      assert(!daemon.uploads.some((batch) => batch.session === quietSession), "the quiet source never had a batch");
+      assert(daemon.uploads.every((batch) => batch.dropped === 0), "sync drops are not also counted in batches");
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
 async function setupJournalHost(host: Host) {
   const machineFile = `${host.dir}/machine-id`;
   await Deno.writeTextFile(machineFile, `${MACHINE_ID}\n`);
@@ -509,6 +619,53 @@ Deno.test("a disconnected reader stops when its lease expires and does not backf
       await daemon.stop();
     }
   });
+});
+
+Deno.test("quiet Always sessions resume at the live tail after a lease expires across restart", async () => {
+  for (const stopBeforeExpiry of [true, false]) {
+    await withHost(async (host) => {
+      const id = sourceId(BACKUP_ID);
+      assertEquals((await cli(host, ["share", id, "--allow-capture"])).code, 0);
+      const startedAt = Date.now() - 30_000;
+      let leaseUntil = 0;
+      const first = startDaemon(host, {
+        sessions: (sync) => {
+          leaseUntil ||= Date.now() + 3_000;
+          const grant = grantOf(sync, id);
+          return grant ? [{ source: id, grant, session: SESSION, startedAt, until: null, leaseUntil }] : [];
+        },
+      });
+      try {
+        await waitForStream(host, first, BACKUP_ID);
+        if (!stopBeforeExpiry) {
+          await first.waitFor(() => host.engine.openLogStreams(BACKUP_ID) === 0, "quiet reader closes when the lease expires");
+        }
+      } finally {
+        await first.stop();
+      }
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, Math.max(0, leaseUntil + 100 - Date.now()));
+      await promise;
+      const reconnectAt = Date.now();
+      const second = startDaemon(host, {
+        sessions: (sync) => {
+          const grant = grantOf(sync, id);
+          return grant ? [{ source: id, grant, session: SESSION, startedAt, until: null }] : [];
+        },
+      });
+      try {
+        await waitForStream(host, second, BACKUP_ID);
+        assert(Number(host.engine.logRequests.at(-1)!.since) * 1000 >= reconnectAt - 1);
+        await host.engine.emit(BACKUP_ID, "stdout", ["disconnected output\n"], nsAt(leaseUntil));
+        await host.engine.emit(BACKUP_ID, "stdout", ["new output\n"], nsAt(Date.now()));
+        await second.waitFor(() => accepted(second).length > 0, "renewed reader delivers live output");
+        assertEquals(accepted(second).map((record) => record.message), ["new output"]);
+        assertEquals(second.uploads[0].gap, "lease");
+      } finally {
+        await second.stop();
+      }
+    });
+  }
 });
 
 Deno.test("a replaced container reports replacedBy on the missing source and the new container stays Hidden and unread", async () => {

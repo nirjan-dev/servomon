@@ -1,7 +1,6 @@
 import { z } from "zod";
-import { canonicalLogDestination } from "../../../shared/lib/logAccess";
-import type { AgentPrincipal } from "./auth";
-import { getAgent, listAgents } from "./agentStore";
+import { canonicalLogDestination } from "../../shared/logAccess";
+import { isCurrentEnrollment, listAgents, logEnrollmentOf, type AgentEnrollment } from "./agentStore";
 import { type AppliedState, type CaptureMode, type CoverageGap, type LogAccessStatus, logStore, type SessionEndReason } from "./logStore";
 
 // Log source catalog: the sources each host's local policy lets Servomon
@@ -61,10 +60,13 @@ const coverageSchema = z.discriminatedUnion("status", [
 const captureSchema = z
   .object({
     session: z.string().uuid(),
-    state: z.enum(["reading", "waiting", "failed"]),
+    state: z.enum(["reading", "waiting", "failed", "stopped"]),
     reason: z.enum(["unsupported", "missing", "denied", "error"]).optional(),
+    drops: z.object({ epoch: z.string().uuid(), count: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }).strict().optional(),
   })
-  .strict();
+  .strict()
+  .refine((capture) => capture.state !== "stopped" || (capture.drops !== undefined && capture.reason === undefined),
+    "stopped reports carry only drop counts");
 
 export const inventorySyncSchema = z
   .object({
@@ -85,7 +87,12 @@ export type InventorySync = z.infer<typeof inventorySyncSchema>;
 type SyncedSource = InventorySync["sources"][number];
 export type SourceCoverage = InventorySync["coverage"];
 
-type StoredInventory = Omit<InventorySync, "captures"> & { agentId: string; system: string; syncedAt: number };
+type StoredInventory = Omit<InventorySync, "captures"> & {
+  agentId: string;
+  enrollment?: string;
+  system: string;
+  syncedAt: number;
+};
 
 /** The capture currently requested for a source; `applied` is what its agent last reported. */
 export type SourceCapture = {
@@ -151,47 +158,52 @@ async function writeInventory<T>(system: string, write: () => Promise<T>): Promi
 }
 
 /** Replaces the inventory of the agent's own system. Returns the sync time, or null if the enrollment is gone. */
-export async function saveInventory(agent: AgentPrincipal, inventory: InventorySync): Promise<number | null> {
+export async function saveInventory(agent: AgentEnrollment, inventory: InventorySync): Promise<number | null> {
   return writeInventory(agent.system, async () => {
-    if (!(await getAgent(agent.agentId))) return null;
+    if (!(await isCurrentEnrollment(agent))) return null;
     const syncedAt = Date.now();
     const { captures: _captures, ...stored } = inventory;
-    await storage().setItem(agent.system, { ...stored, agentId: agent.agentId, system: agent.system, syncedAt });
+    await storage().setItem(agent.system, {
+      ...stored, agentId: agent.agentId, enrollment: agent.enrollment, system: agent.system, syncedAt,
+    });
     return syncedAt;
   });
 }
 
-type CurrentSource = SyncedSource & { agentId: string; reviewDestination?: string };
+type CurrentSource = SyncedSource & { agentId: string; enrollment: string; reviewDestination?: string };
 
 /** The current enrollment's synced source, or null when the system or source is not listed. */
 export async function currentSource(system: string, id: string): Promise<CurrentSource | null> {
   const stored = await storage().getItem(system);
-  if (!stored || !(await getAgent(stored.agentId))) return null;
+  if (!stored) return null;
+  const { agentId } = stored;
+  const enrollment = stored.enrollment ?? agentId;
+  if (!(await isCurrentEnrollment({ agentId, system, enrollment }))) return null;
   const source = stored.sources.find((s) => s.id === id);
-  return source ? { ...source, agentId: stored.agentId, reviewDestination: stored.reviewDestination } : null;
+  return source ? { ...source, agentId, enrollment, reviewDestination: stored.reviewDestination } : null;
 }
 
 export function reviewedCaptureGrant(source: CurrentSource): Promise<string | null> {
   return source.approval && source.reviewDestination
     ? logStore.reusableAccess({
-        agentId: source.agentId, source: source.id, destination: source.reviewDestination, approval: source.approval,
+        enrollment: source.enrollment, source: source.id, destination: source.reviewDestination, approval: source.approval,
       })
     : Promise.resolve(null);
 }
 
 /** Every enrolled system with its current enrollment's inventory and captures, sorted by system name. */
 export async function listCatalog(): Promise<CatalogSystem[]> {
-  const agents = await listAgents();
+  const agents = (await listAgents()).map((agent) => ({ system: agent.system, enrollment: logEnrollmentOf(agent) }));
   const [overlay, requests] = await Promise.all([
-    logStore.catalogOverlay(agents.map((a) => ({ agentId: a.agentId, system: a.system }))),
-    logStore.listAccess(agents.map((a) => a.agentId)),
+    logStore.catalogOverlay(agents),
+    logStore.listAccess(agents.map((a) => a.enrollment)),
   ]);
-  const accessOf = new Map(requests.map(({ agentId, ...request }) => [`${agentId} ${request.source}`, request]));
-  const captureOf = new Map(overlay.active.map((s) => [`${s.agentId} ${s.source}`, s]));
-  const latestOf = new Map(overlay.latest.map((s) => [`${s.agentId} ${s.source}`, s]));
+  const accessOf = new Map(requests.map(({ enrollment, ...request }) => [`${enrollment} ${request.source}`, request]));
+  const captureOf = new Map(overlay.active.map((s) => [`${s.enrollment} ${s.source}`, s]));
+  const latestOf = new Map(overlay.latest.map((s) => [`${s.enrollment} ${s.source}`, s]));
   const replacesOf = new Map<string, string>();
   for (const s of overlay.latest) {
-    if (s.replacedBy) replacesOf.set(`${s.agentId} ${s.replacedBy}`, s.source);
+    if (s.replacedBy) replacesOf.set(`${s.enrollment} ${s.replacedBy}`, s.source);
   }
   const gapsOf = new Map<string, CoverageGap[]>();
   for (const gap of overlay.gaps) {
@@ -206,11 +218,11 @@ export async function listCatalog(): Promise<CatalogSystem[]> {
   const systems = await Promise.all(
     agents.map(async (agent): Promise<CatalogSystem> => {
       const stored = await storage().getItem(agent.system);
-      if (!stored || stored.agentId !== agent.agentId) {
+      if (!stored || (stored.enrollment ?? stored.agentId) !== agent.enrollment) {
         return { system: agent.system, syncedAt: null, coverage: null, sources: [] };
       }
       for (const s of stored.sources) {
-        if (s.replacedBy) replacesOf.set(`${agent.agentId} ${s.replacedBy}`, s.id);
+        if (s.replacedBy) replacesOf.set(`${agent.enrollment} ${s.replacedBy}`, s.id);
       }
       return {
         system: agent.system,
@@ -219,12 +231,13 @@ export async function listCatalog(): Promise<CatalogSystem[]> {
         sources: stored.sources
           .toSorted((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
           .map(({ grant: _grant, approval, replacedBy: syncedReplacedBy, ...source }) => {
-            const request = accessOf.get(`${agent.agentId} ${source.id}`) ?? null;
+            const key = `${agent.enrollment} ${source.id}`;
+            const request = accessOf.get(key) ?? null;
             const canReuse = Boolean(approval && request?.status === "approved-reusable" && request.active &&
               request.destination === stored.reviewDestination);
             const access = canReuse ? "capture" : source.access;
-            const session = captureOf.get(`${agent.agentId} ${source.id}`);
-            const latest = latestOf.get(`${agent.agentId} ${source.id}`);
+            const session = captureOf.get(key);
+            const latest = latestOf.get(key);
             const stats = statsOf.get(`${agent.system} ${source.id}`);
             const retained = retainedOf.get(`${agent.system} ${source.id}`);
             const stopPending = !session && Boolean(latest && latest.endedAt !== null && !latest.stopConfirmed);
@@ -240,12 +253,12 @@ export async function listCatalog(): Promise<CatalogSystem[]> {
                 }
               : null;
             const replacedBy = (lastCapture?.endReason === "replaced" ? lastCapture.replacedBy : null) ?? syncedReplacedBy ?? null;
-            const replaces = replacesOf.get(`${agent.agentId} ${source.id}`) ?? null;
+            const replaces = replacesOf.get(key) ?? null;
             return {
               ...source,
               access,
               requestDestination: source.access === "list" ? stored.reviewDestination ?? null : null,
-              requestEnrollment: source.access === "list" && stored.reviewDestination ? agent.agentId : null,
+              requestEnrollment: source.access === "list" && stored.reviewDestination ? agent.enrollment : null,
               accessRequest: request,
               debugMinutes: DEBUG_MINUTES[access],
               allowAlways: ALLOW_ALWAYS[access],

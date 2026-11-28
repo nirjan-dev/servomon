@@ -37,9 +37,9 @@ As the host administrator, download and verify the installer before running it:
 
 ```sh
 release=https://github.com/nirjan-dev/servomon/releases/latest/download
-curl -fLO "$release/install.sh"
-curl -fLO "$release/SHA256SUMS"
-grep '  install.sh$' SHA256SUMS | sha256sum --check
+curl -fLO "$release/install.sh" &&
+curl -fLO "$release/SHA256SUMS" &&
+grep '  install.sh$' SHA256SUMS | sha256sum --check --strict &&
 sudo sh ./install.sh --restricted --server https://monitor.example.com --name mini-pc
 ```
 

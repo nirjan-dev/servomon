@@ -27,7 +27,7 @@ export type LogAccessDecision = "session" | "reusable" | "deny";
 
 export type CaptureSession = {
   session: string;
-  agentId: string;
+  enrollment: string;
   system: string;
   source: string;
   name: string;
@@ -197,31 +197,35 @@ async function request<T>(op: string, args: Record<string, unknown> = {}): Promi
 
 export const logStore = {
   admission: () => request<null>("admission", { maxAgeMs: LOG_MAX_AGE_MS }),
-  createAccess: (args: AccessScope & { agentId: string; codeHash: string }) =>
+  createAccess: (args: AccessScope & { enrollment: string; codeHash: string }) =>
     request<{ status: "created"; expiresAt: number } | { status: "conflict" | "limit" | "retired" }>("createAccess", args),
-  readAccess: (args: { agentId: string; codeHash: string }) =>
+  readAccess: (args: { enrollment: string; codeHash: string }) =>
     request<(LogAccessStatus & AccessScope) | null>("readAccess", args),
-  decideAccess: (args: { agentId: string; codeHash: string; request: string; decision: LogAccessDecision; durationMs: number }) =>
+  decideAccess: (args: { enrollment: string; codeHash: string; request: string; decision: LogAccessDecision; durationMs: number }) =>
     request<{ now: number; until: number | null } | null>("decideAccess", args),
-  listAccess: (agentIds: string[]) => request<(LogAccessStatus & { agentId: string })[]>("listAccess", { agentIds }),
-  reusableAccess: (args: { agentId: string; source: string; destination: string; approval: string }) =>
+  listAccess: (enrollments: string[]) => request<(LogAccessStatus & { enrollment: string })[]>("listAccess", { enrollments }),
+  reusableAccess: (args: { enrollment: string; source: string; destination: string; approval: string }) =>
     request<string | null>("reusableAccess", args),
   startSession: (
-    args: Pick<CaptureSession, "agentId" | "system" | "source" | "name" | "grant" | "mode"> & {
+    args: Pick<CaptureSession, "enrollment" | "system" | "source" | "name" | "grant" | "mode"> & {
       id: string; durationMs: number | null; reviewed?: true; destination?: string;
     },
   ) => request<{ conflict: boolean; session: CaptureSession | null; retired?: never } | { retired: true }>("startSession", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
-  endSession: (args: { agentId: string; source: string; reason: SessionEndReason }) => request<{ ended: boolean }>("endSession", args),
+  endSession: (args: { enrollment: string; source: string; reason: SessionEndReason }) => request<{ ended: boolean }>("endSession", args),
   syncSessions: (args: {
-    agentId: string;
+    enrollment: string;
     sources?: { id: string; name: string; state: string; access?: string; approval?: string; replacedBy?: string }[];
     reviewDestination?: string;
     now?: number;
     grants: [source: string, grant: string][];
-    captures?: { session: string; state: Exclude<AppliedState, "pending">; reason?: string }[];
+    captures?: {
+      session: string;
+      state: Exclude<AppliedState, "pending"> | "stopped";
+      reason?: string;
+      drops?: { epoch: string; count: number };
+    }[];
   }) => request<{ sessions: CaptureSession[]; revoked: AccessScope[]; retired?: true }>("syncSessions", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
-  activeSessions: (agentIds: string[]) => request<CaptureSession[]>("activeSessions", { agentIds }),
-  catalogOverlay: (agents: { agentId: string; system: string }[]) =>
+  catalogOverlay: (agents: { enrollment: string; system: string }[]) =>
     request<{
       active: CaptureSession[];
       latest: CaptureSession[];
@@ -230,7 +234,7 @@ export const logStore = {
       retained: { system: string; source: string; name: string | null; entries: number; oldest: number; newest: number }[];
     }>("catalogOverlay", { agents, maxAgeMs: LOG_MAX_AGE_MS }),
   ingest: (args: {
-    agentId: string;
+    enrollment: string;
     batch: string;
     session: string;
     source: string;
@@ -247,13 +251,13 @@ export const logStore = {
   attentionList: (args: { acknowledged: boolean; before?: number; limit: number }) =>
     request<AttentionPage>("attentionList", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
   acknowledgeAttention: (id: number) => request<boolean>("acknowledgeAttention", { id, maxAgeMs: LOG_MAX_AGE_MS }),
-  attentionSettings: (system: string, agentId: string) =>
+  attentionSettings: (system: string, enrollment: string) =>
     request<{ notifications: boolean; formats: { source: string; format: Exclude<AttentionFormat, "off"> }[] }>(
-      "attentionSettings", { system, agentId },
+      "attentionSettings", { system, enrollment },
     ),
-  setAttentionNotifications: (system: string, agentId: string, enabled: boolean) =>
-    request<boolean>("setAttentionNotifications", { system, agentId, enabled }),
-  setAttentionFormat: (args: { agentId: string; system: string; source: string; grant: string; format: AttentionFormat }) =>
+  setAttentionNotifications: (system: string, enrollment: string, enabled: boolean) =>
+    request<boolean>("setAttentionNotifications", { system, enrollment, enabled }),
+  setAttentionFormat: (args: { enrollment: string; system: string; source: string; grant: string; format: AttentionFormat }) =>
     request<boolean>("setAttentionFormat", args),
   query: (args: QueryArgs & { scanLimit: number; maxBytes: number }) =>
     request<QueryPage | null>("query", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
@@ -262,7 +266,7 @@ export const logStore = {
   retained: (system: string) => request<RetainedReport>("retained", { system, maxAgeMs: LOG_MAX_AGE_MS }),
   cleanup: (limit: number) => request<{ records: number; more: boolean }>("cleanup", { limit, maxAgeMs: LOG_MAX_AGE_MS }),
   purgeSource: (system: string, source: string) => request<{ records: number; continuing: boolean }>("purgeSource", { system, source }),
-  removeAgent: (agentId: string) => request<null>("removeAgent", { agentId }),
+  retireEnrollment: (enrollment: string) => request<null>("retireEnrollment", { enrollment }),
   deleteSystem: (system: string) => request<{ records: number }>("deleteSystem", { system }),
   async close(): Promise<void> {
     if (!worker) return;

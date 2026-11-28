@@ -27,16 +27,19 @@ export async function auditLogAccess(event: AccessEvent, scope: AccessAudit): Pr
 
 export async function readAccessBody(event: H3Event): Promise<unknown> {
   setHeader(event, "Cache-Control", "no-store");
-  const maxBytes = 2048;
+  return readBoundedJson(event, 2048, "Access request too large");
+}
+
+export async function readBoundedJson(event: H3Event, maxBytes: number, statusMessage: string): Promise<unknown> {
   if (Number(getHeader(event, "content-length")) > maxBytes) {
-    throw createError({ statusCode: 413, statusMessage: "Access request too large" });
+    throw createError({ statusCode: 413, statusMessage });
   }
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of event.node.req.iterator({ destroyOnReturn: false })) {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += bytes.length;
-    if (size > maxBytes) throw createError({ statusCode: 413, statusMessage: "Access request too large" });
+    if (size > maxBytes) throw createError({ statusCode: 413, statusMessage });
     chunks.push(bytes);
   }
   try {

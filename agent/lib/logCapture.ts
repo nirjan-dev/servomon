@@ -9,20 +9,21 @@
 // the reader and discards unsent records. Lease recovery never backfills
 // the disconnected interval.
 //
-// Delivery: one memory queue (no disk spool) bounded by bytes; when full,
-// new records are dropped and counted. Batches go out one at a time, at most
-// once a second per session or when full; a retry resends the same batch ID
+// Delivery: one memory queue (no disk spool) bounded by bytes, with space
+// reserved for Always. New records that don't fit are dropped and counted.
+// Batches go out one at a time, at most once a second per session or when
+// full; a retry resends the same batch ID
 // so the server never stores it twice. After an acknowledgement the
 // agent can resume. Docker retains an occurrence count at its timestamp
 // boundary, so a reconnect does not discard genuine equal-timestamp repeats
 // when the engine replays the boundary in order (best effort).
 
 import { log } from "../../shared/lib/log.ts";
-import { SESSION_APPROVAL_MS } from "../../shared/lib/logAccess.ts";
+import { SESSION_APPROVAL_MS } from "../../web/shared/logAccess.ts";
 import { type DockerLogLine, followDockerLogs, LogStreamError, type LogStreamName } from "./dockerLogs.ts";
 import { followJournalLogs, type JournalLogLine, type JournalRecordMeta } from "./journalLogs.ts";
 import { approvalInScope, type ReviewScope } from "./logReviewScope.ts";
-import { type CaptureReport, MAX_SESSION_MS, type Policy, type SourceKind } from "./logSources.ts";
+import { type CaptureReport, directGrantInScope, MAX_SESSION_MS, type Policy, type SourceKind } from "./logSources.ts";
 import { activeProtectedGrant, followProtected, type ProtectedGrant, protectedGrantPresent, restrictedProfile } from "./protectedLogs.ts";
 
 /** A capture session as the server lists it on sync. */
@@ -57,6 +58,7 @@ export type UploadRecord = {
 export const MAX_MESSAGE_BYTES = 8 * 1024;
 export const MAX_BATCH_BYTES = 64 * 1024;
 const MAX_QUEUE_BYTES = 1024 * 1024;
+const MAX_DEBUG_QUEUE_BYTES = MAX_QUEUE_BYTES * 3 / 4;
 const BATCH_DELAY_MS = 1_000;
 const REOPEN_MS = 5_000;
 const FAILED_RETRY_MS = 30_000;
@@ -73,7 +75,9 @@ export type LogCaptureOptions = {
   reviewScope?: ReviewScope | null;
   /** Whether the server has advertised support for position and catch-up metadata. */
   attentionPositions: () => boolean;
-  /** Called when a session's applied state changes, so the next sync reports it promptly. */
+  /** Whether the server counts cumulative drop reports on sync. */
+  captureDrops: () => boolean;
+  /** Called when a session's applied state or reported drop count changes. */
   onChange: () => void;
 };
 
@@ -82,6 +86,8 @@ export type LogCapture = {
   reconcile(sessions: CaptureSession[], policy: Policy, authoritative?: boolean): void;
   /** Applied state of every session being captured, for the sync body. */
   reports(): CaptureReport[];
+  /** Marks drop counts persisted by a successful sync. */
+  acknowledgeReports(reports: CaptureReport[]): void;
   stop(): Promise<void>;
 };
 
@@ -138,6 +144,7 @@ type Gap = "lease" | "cursor";
 
 type Reader = {
   session: CaptureSession;
+  always: boolean;
   kind: SourceKind;
   target: string;
   protectedGrant?: ProtectedGrant;
@@ -172,15 +179,18 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
   const restricted = restrictedProfile();
   /** Sessions that ended here (deadline, rejection): never reopened, even if a stale sync still lists them. */
   const finished = new Set<string>();
-  /** Sessions whose 60 s lease lapsed while disconnected; if renewed later, start from renewal time (never backfill). */
-  const leaseExpired = new Set<string>();
+  // A server may receive the same cumulative count after a lost sync response.
+  const dropEpoch = crypto.randomUUID();
+  const syncDrops = new Map<string, { count: number; acknowledged: number }>();
+  let queuedBytes = 0;
+  let debugQueuedBytes = 0;
   let client = Deno.createHttpClient({});
   let stopped = false;
   let inflight: Batch | null = null;
   let uploadTimer: Parameters<typeof clearTimeout>[0];
   let uploading: Promise<void> | undefined;
   let retryMs = 0;
-  let checkpoints = readCheckpoints(options.dir);
+  const checkpoints = readCheckpoints(options.dir);
 
   function setReport(reader: Reader, report: CaptureReport): void {
     if (reader.report.state === report.state && reader.report.reason === report.reason) return;
@@ -188,21 +198,31 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
     options.onChange();
   }
 
-  function totalQueued(): number {
-    let total = 0;
-    for (const reader of readers.values()) total += reader.queuedBytes;
-    return total;
+  function releaseQueueBytes(reader: Reader, bytes: number): void {
+    reader.queuedBytes -= bytes;
+    queuedBytes -= bytes;
+    if (!reader.always) debugQueuedBytes -= bytes;
   }
 
   function enqueueRecord(reader: Reader, record: UploadRecord, checkpoint: Position): void {
     const bytes = new TextEncoder().encode(JSON.stringify(record)).length + 1;
-    if (totalQueued() + bytes > MAX_QUEUE_BYTES) {
-      reader.dropped++;
+    if (queuedBytes + bytes > MAX_QUEUE_BYTES || (!reader.always && debugQueuedBytes + bytes > MAX_DEBUG_QUEUE_BYTES)) {
+      if (options.captureDrops()) {
+        const id = reader.session.session;
+        const drops = syncDrops.get(id);
+        if (drops) drops.count++;
+        else syncDrops.set(id, { count: 1, acknowledged: 0 });
+        options.onChange();
+      } else {
+        reader.dropped++;
+      }
       return;
     }
     if (!reader.queue.length) reader.firstQueuedAt = Date.now();
     reader.queue.push({ record, checkpoint, bytes });
     reader.queuedBytes += bytes;
+    queuedBytes += bytes;
+    if (!reader.always) debugQueuedBytes += bytes;
     scheduleUpload(reader.queuedBytes >= MAX_BATCH_BYTES ? 0 : BATCH_DELAY_MS);
   }
 
@@ -322,26 +342,34 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
     }
   }
 
-  function scheduleLease(reader: Reader, leaseUntil: number): void {
-    if (reader.leaseTimer !== undefined && reader.leaseUntil === leaseUntil) return;
+  function scheduleLease(reader: Reader, leaseUntil: number): boolean {
+    if (reader.leaseTimer !== undefined && reader.leaseUntil === leaseUntil) return false;
     reader.leaseUntil = leaseUntil;
     reader.renewProtected?.(leaseUntil);
     clearTimeout(reader.leaseTimer);
     reader.leaseTimer = setTimeout(() => endLease(reader), Math.max(0, leaseUntil - Date.now()));
+    const id = reader.session.session;
+    const saved = checkpoints[id] ??= { leaseUntil };
+    saved.startAtMs = reader.startAtMs;
+    saved.leaseUntil = leaseUntil;
+    if (reader.gap === "lease") saved.gap = "lease";
+    return true;
   }
 
   function start(session: CaptureSession, kind: SourceKind, target: string, deadline: number, leaseUntil: number, protectedGrant?: ProtectedGrant): void {
     const abort = new AbortController();
-    const afterExpiredLease = leaseExpired.delete(session.session);
-    const saved = afterExpiredLease ? undefined : checkpoints[session.session];
-    const checkpointLeaseExpired = saved !== undefined && saved.leaseUntil <= Date.now();
-    const checkpoint = checkpointLeaseExpired ? undefined : saved?.position;
-    const resumedAfterGap = afterExpiredLease || checkpointLeaseExpired;
+    const saved = checkpoints[session.session];
+    const resumedAfterGap = saved !== undefined && saved.leaseUntil <= Date.now();
+    const checkpoint = resumedAfterGap ? undefined : saved?.position;
     // Purge opens a new reader at the local tail rather than trusting a
     // cross-host clock comparison or replaying under the old checkpoint.
-    const startAtMs = resumedAfterGap || (session.runId && !checkpoint) ? Date.now() : session.startedAt;
+    const startAtMs = resumedAfterGap ? Date.now()
+      : saved?.startAtMs ?? (session.runId && !checkpoint ? Date.now() : session.startedAt);
+    // A recovered lease must not persist its old checkpoint with the new lease.
+    if (resumedAfterGap) delete checkpoints[session.session];
     const reader: Reader = {
       session,
+      always: session.mode === "always" || (session.mode === undefined && session.until === null),
       protectedGrant,
       kind,
       target,
@@ -353,7 +381,7 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
       queue: [],
       queuedBytes: 0,
       dropped: 0,
-      gap: resumedAfterGap ? "lease" : null,
+      gap: resumedAfterGap ? "lease" : saved?.gap ?? null,
       lastDocker: kind === "docker" ? readDockerPosition(checkpoint) : null,
       lastCursor: kind === "journal" && checkpoint ? checkpoint : null,
       firstQueuedAt: 0,
@@ -381,30 +409,33 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
   function endLease(reader: Reader): void {
     if (readers.get(reader.session.session) !== reader) return;
     readers.delete(reader.session.session);
-    leaseExpired.add(reader.session.session);
-    delete checkpoints[reader.session.session];
+    checkpoints[reader.session.session] = { leaseUntil: 0 };
     saveCheckpoints();
     reader.abort.abort();
-    reader.queue = [];
-    reader.queuedBytes = 0;
+    reader.queue.length = 0;
+    releaseQueueBytes(reader, reader.queuedBytes);
     if (inflight?.reader === reader) inflight = null;
     log.info("log capture paused: lease expired", { source: reader.session.source, session: reader.session.session });
     options.onChange();
   }
 
   /** Stops a reader and discards everything it has not delivered. */
-  function end(reader: Reader, why: string): void {
-    if (readers.get(reader.session.session) !== reader) return;
+  function end(reader: Reader, why: string, persist = true): boolean {
+    if (readers.get(reader.session.session) !== reader) return false;
     readers.delete(reader.session.session);
     finished.add(reader.session.session);
-    delete checkpoints[reader.session.session];
-    saveCheckpoints();
+    const removedCheckpoint = Object.hasOwn(checkpoints, reader.session.session);
+    if (removedCheckpoint) {
+      delete checkpoints[reader.session.session];
+      if (persist) saveCheckpoints();
+    }
     reader.abort.abort();
-    reader.queue = [];
-    reader.queuedBytes = 0;
+    reader.queue.length = 0;
+    releaseQueueBytes(reader, reader.queuedBytes);
     if (inflight?.reader === reader) inflight = null;
     log.info("log capture stopped", { source: reader.session.source, session: reader.session.session, reason: why });
     options.onChange();
+    return removedCheckpoint;
   }
 
   function nextBatch(force: boolean): Batch | null {
@@ -443,21 +474,24 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
 
   function acknowledge(batch: Batch): void {
     const { reader } = batch;
-    const sent = reader.queue.splice(0, batch.count);
-    for (const item of sent) reader.queuedBytes -= item.bytes;
+    let bytes = 0;
+    for (let i = 0; i < batch.count; i++) bytes += reader.queue[i].bytes;
+    reader.queue.splice(0, batch.count);
+    releaseQueueBytes(reader, bytes);
     reader.dropped -= batch.dropped;
     if (batch.gap && reader.gap === batch.gap) reader.gap = null;
     if (reader.queue.length) reader.firstQueuedAt = Date.now() - BATCH_DELAY_MS;
-    if (batch.checkpoint !== null) {
-      const position = typeof batch.checkpoint === "string" ? batch.checkpoint : dockerPositionText(batch.checkpoint);
-      checkpoints[reader.session.session] = { position, leaseUntil: reader.leaseUntil };
+    if (batch.checkpoint !== null || batch.gap === "lease") {
+      const saved = checkpoints[reader.session.session];
+      if (batch.checkpoint !== null) {
+        saved.position = typeof batch.checkpoint === "string" ? batch.checkpoint : dockerPositionText(batch.checkpoint);
+      }
+      if (batch.gap === "lease") delete saved.gap;
       saveCheckpoints();
     }
   }
 
   function saveCheckpoints(): void {
-    // Only sessions still being captured are worth resuming.
-    checkpoints = Object.fromEntries(Object.entries(checkpoints).filter(([session]) => readers.has(session)));
     const path = `${options.dir}/${CHECKPOINT_FILE}`;
     try {
       Deno.writeTextFileSync(`${path}.tmp-${Deno.pid}`, JSON.stringify(checkpoints) + "\n", { mode: 0o600 });
@@ -548,7 +582,7 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
         const approval = entry.exposure === "list" ? approvalInScope(entry.approval, options.reviewScope) : undefined;
         const protectedGrant = entry.protected ? activeProtectedGrant(session.source, entry) : undefined;
         if ((restricted || entry.protected) && !protectedGrant) continue;
-        if ((approval?.request ?? entry.grant) !== session.grant) continue;
+        if ((approval?.request ?? directGrantInScope(entry, options.reviewScope)) !== session.grant) continue;
         const mode = session.mode ?? (session.until === null ? "always" : "debug");
         let deadline: number;
         const exposure = approval?.decision === "reusable" ? "capture" : entry.exposure;
@@ -566,27 +600,72 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
         if (deadline <= now) continue;
         const rawLease = typeof session.leaseUntil === "number" ? session.leaseUntil : now + MAX_LEASE_MS;
         const leaseUntil = Math.min(deadline, rawLease, now + MAX_LEASE_MS);
-        if (leaseUntil <= now) continue;
         wanted.set(session.session, { session, kind: entry.kind, target: entry.containerId, deadline, leaseUntil, protectedGrant });
       }
+      let checkpointChanged = false;
       for (const reader of [...readers.values()]) {
-        if (!wanted.has(reader.session.session)) end(reader, "no longer granted or requested");
+        if (!wanted.has(reader.session.session)) {
+          if (end(reader, "no longer granted or requested", false)) checkpointChanged = true;
+        } else if (reader.leaseUntil <= now) endLease(reader);
       }
       for (const [id, want] of wanted) {
+        if (want.leaseUntil <= now) {
+          const existing = readers.get(id);
+          if (existing) endLease(existing);
+          else if (!finished.has(id) && checkpoints[id]?.leaseUntil !== 0) {
+            checkpoints[id] = { leaseUntil: 0 };
+            checkpointChanged = true;
+          }
+          continue;
+        }
         const existing = readers.get(id);
         if (existing) {
           existing.session = want.session;
-          scheduleLease(existing, want.leaseUntil);
+          if (scheduleLease(existing, want.leaseUntil)) checkpointChanged = true;
         } else if (!finished.has(id)) {
           start(want.session, want.kind, want.target, want.deadline, want.leaseUntil, want.protectedGrant);
+          checkpointChanged = true;
         }
       }
       // Before first sync, an empty local view says nothing about the
       // previous process's checkpoint or which server sessions still exist.
-      if (authoritative && Object.keys(checkpoints).some((id) => !readers.has(id))) saveCheckpoints();
+      if (authoritative) {
+        if (syncDrops.size) {
+          const listed = new Set(sessions.map((session) => session.session));
+          for (const [id, { count, acknowledged }] of syncDrops) {
+            if (count === acknowledged && !listed.has(id)) syncDrops.delete(id);
+          }
+        }
+        for (const id of Object.keys(checkpoints)) {
+          if (wanted.has(id)) continue;
+          delete checkpoints[id];
+          checkpointChanged = true;
+        }
+      }
+      if (checkpointChanged) saveCheckpoints();
     },
     reports() {
-      return [...readers.values()].map((reader) => reader.report);
+      const reports: CaptureReport[] = [];
+      const includeDrops = options.captureDrops();
+      for (const [id, reader] of readers) {
+        const count = includeDrops ? syncDrops.get(id)?.count : undefined;
+        reports.push(count ? { ...reader.report, drops: { epoch: dropEpoch, count } } : reader.report);
+      }
+      if (includeDrops) {
+        for (const [session, { count, acknowledged }] of syncDrops) {
+          if (!readers.has(session) && count > acknowledged) {
+            reports.push({ session, state: "stopped", drops: { epoch: dropEpoch, count } });
+          }
+        }
+      }
+      return reports;
+    },
+    acknowledgeReports(reports) {
+      for (const report of reports) {
+        if (!report.drops) continue;
+        const drops = syncDrops.get(report.session);
+        if (drops) drops.acknowledged = report.drops.count;
+      }
     },
     async stop() {
       stopped = true;
@@ -600,13 +679,13 @@ export function startLogCapture(options: LogCaptureOptions): LogCapture {
   };
 }
 
-type CheckpointEntry = { position: string; leaseUntil: number };
+type CheckpointEntry = { position?: string; leaseUntil: number; startAtMs?: number; gap?: "lease" };
 
 function readCheckpoints(dir: string): Record<string, CheckpointEntry> {
+  const out: Record<string, CheckpointEntry> = Object.create(null);
   try {
     const parsed = JSON.parse(Deno.readTextFileSync(`${dir}/${CHECKPOINT_FILE}`));
     if (parsed && typeof parsed === "object") {
-      const out: Record<string, CheckpointEntry> = {};
       for (const [key, entry] of Object.entries(parsed)) {
         // Before leases, Docker timestamps and journal cursors were bare strings.
         if (typeof entry === "string" && entry.length > 0 && entry.length <= 256) {
@@ -615,17 +694,21 @@ function readCheckpoints(dir: string): Record<string, CheckpointEntry> {
           // Docker-only lease checkpoints used `ns` before journal cursors.
           const saved = entry as Partial<CheckpointEntry> & { ns?: unknown };
           const position = saved.position ?? saved.ns;
-          if (typeof position === "string" && position.length > 0 && position.length <= 256 && typeof saved.leaseUntil === "number") {
-            out[key] = { position, leaseUntil: saved.leaseUntil };
+          if (typeof saved.leaseUntil === "number" && Number.isFinite(saved.leaseUntil)) {
+            out[key] = {
+              leaseUntil: saved.leaseUntil,
+              ...(typeof position === "string" && position.length > 0 && position.length <= 256 ? { position } : {}),
+              ...(Number.isSafeInteger(saved.startAtMs) ? { startAtMs: saved.startAtMs } : {}),
+              ...(saved.gap === "lease" ? { gap: saved.gap } : {}),
+            };
           }
         }
       }
-      return out;
     }
   } catch {
     // none yet
   }
-  return {};
+  return out;
 }
 
 function truncateUtf8(text: string, maxBytes: number): string {

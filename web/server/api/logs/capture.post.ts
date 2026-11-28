@@ -34,7 +34,7 @@ export default defineEventHandler(async (event) => {
   setHeader(event, "Cache-Control", "no-store");
 
   if (parsed.data.mode === "off") {
-    const { ended } = await logStore.endSession({ agentId: source.agentId, source: id, reason: "stopped" });
+    const { ended } = await logStore.endSession({ enrollment: source.enrollment, source: id, reason: "stopped" });
     if (ended) await audit({ event: "log-capture-stopped", actor, system, source: id });
     return { capture: null };
   }
@@ -50,7 +50,7 @@ export default defineEventHandler(async (event) => {
     }
     const started = await logStore.startSession({
       id: randomUUID(),
-      agentId: source.agentId,
+      enrollment: source.enrollment,
       system,
       source: id,
       name: source.name,
@@ -74,7 +74,7 @@ export default defineEventHandler(async (event) => {
   }
   const started = await logStore.startSession({
     id: randomUUID(),
-    agentId: source.agentId,
+    enrollment: source.enrollment,
     system,
     source: id,
     name: source.name,

@@ -163,25 +163,28 @@ function closeQuietly(conn: Deno.Conn): void {
   }
 }
 
-export type ConnectionCounter = { url: string; count(): number; close(): Promise<void> };
+type TestServer = {
+  url: string;
+  count(): number;
+  handle(handler: ((request: Request) => Response | Promise<Response>) | undefined): void;
+  close(): Promise<void>;
+};
 
-/** Counts TCP connections, standing in for a Servomon server that must never be contacted. */
-export function connectionCounter(): ConnectionCounter {
-  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  let connections = 0;
-  const accepted = (async () => {
-    for await (const conn of listener) {
-      connections++;
-      conn.close();
-    }
-  })().catch(() => {});
+function testServer(): TestServer {
+  let unexpected = 0;
+  let serve: ((request: Request) => Response | Promise<Response>) | undefined;
+  const server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, (request) => {
+    if (serve) return serve(request);
+    unexpected++;
+    return new Response(null, { status: 503 });
+  });
   return {
-    url: `http://127.0.0.1:${(listener.addr as Deno.NetAddr).port}`,
-    count: () => connections,
-    async close() {
-      listener.close();
-      await accepted;
+    url: `http://127.0.0.1:${server.addr.port}`,
+    count: () => unexpected,
+    handle(handler) {
+      serve = handler;
     },
+    close: () => server.shutdown(),
   };
 }
 
@@ -190,9 +193,8 @@ export type Host = {
   socket: string;
   bin: string;
   engine: FakeEngine;
-  server: ConnectionCounter;
+  server: TestServer;
 };
-
 const INHERITED_ENV = ["HOME", "DENO_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "NODE_USE_ENV_PROXY"];
 
 function inheritedEnv(): Record<string, string> {
@@ -215,7 +217,7 @@ export async function withHost(run: (host: Host) => Promise<void>) {
   await Deno.mkdir(bin);
   const socket = `${root}/docker.sock`;
   const engine = fakeEngine(socket, [...CONTAINERS]);
-  const server = connectionCounter();
+  const server = testServer();
   // Any sudo attempt leaves a marker instead of prompting.
   await Deno.writeTextFile(`${bin}/sudo`, `#!/bin/sh\ntouch '${root}/sudo-was-called'\nexit 1\n`, { mode: 0o755 });
   // Default host has no readable systemd/journal unless a test installs fake systemctl/journalctl.
@@ -321,7 +323,7 @@ export type SyncBody = {
   reviewDestination?: string;
   coverage: unknown;
   sources: { id: string; kind?: string; name?: string; state?: string; access: string; grant?: string; approval?: string }[];
-  captures: { session: string; state: string; reason?: string }[];
+  captures: { session: string; state: string; reason?: string; drops?: { epoch: string; count: number } }[];
 };
 export type SyncRequest = { authorization: string | null; body: SyncBody };
 export type CaptureSession = {
@@ -346,6 +348,8 @@ export type BatchRecord = {
 export type BatchBody = { batch: string; session: string; source: string; dropped: number; gap?: string; records: BatchRecord[] };
 
 export type DaemonOptions = {
+  token?: string;
+  destinationPath?: string;
   /** The first N inventory syncs fail with 503, like a server restart. */
   failSyncs?: number;
   /** Sessions the fake server returns on each sync. */
@@ -354,6 +358,7 @@ export type DaemonOptions = {
   syncResponseDelayMs?: number;
   review?: (request: Request) => Response | Promise<Response>;
   attentionPositions?: boolean;
+  captureDrops?: boolean;
   /** HTTP status for an upload; default 200. Every upload is recorded either way. */
   batchStatus?: (body: BatchBody, attempt: number) => number;
 };
@@ -380,8 +385,9 @@ export function startDaemon(host: Host, options: DaemonOptions = {}): Daemon {
   const uploads: BatchBody[] = [];
   const attempts = new Map<string, number>();
   let failuresLeft = options.failSyncs ?? 0;
-  const server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async (req) => {
-    const path = new URL(req.url).pathname;
+  const destinationPath = options.destinationPath ?? "";
+  host.server.handle(async (req) => {
+    const path = new URL(req.url).pathname.slice(destinationPath.length);
     if (path === "/api/logs/access-review" && req.method === "POST" && options.review) return await options.review(req);
     if (path === "/api/logs/sync" && req.method === "POST") {
       const body: SyncBody = await req.json();
@@ -402,7 +408,7 @@ export function startDaemon(host: Host, options: DaemonOptions = {}): Daemon {
         setTimeout(resolve, options.syncResponseDelayMs);
         await promise;
       }
-      return Response.json({ syncedAt, revision: body.revision, sessions, attentionPositions: options.attentionPositions });
+      return Response.json({ syncedAt, revision: body.revision, sessions, attentionPositions: options.attentionPositions, captureDrops: options.captureDrops });
     }
     if (path === "/api/logs/batch" && req.method === "POST") {
       const body: BatchBody = await req.json();
@@ -415,7 +421,7 @@ export function startDaemon(host: Host, options: DaemonOptions = {}): Daemon {
     await req.body?.cancel();
     return new Response(null, { status: path === "/api/metrics" ? 200 : 503 });
   });
-  const serverUrl = `http://127.0.0.1:${server.addr.port}`;
+  const serverUrl = `${host.server.url}${destinationPath}`;
   const probe = Deno.listen({ hostname: "127.0.0.1", port: 0 });
   const localPort = (probe.addr as Deno.NetAddr).port;
   probe.close();
@@ -427,7 +433,7 @@ export function startDaemon(host: Host, options: DaemonOptions = {}): Daemon {
       PATH: `${host.bin}:/usr/bin:/bin`,
       DOCKER_SOCKET: host.socket,
       SERVER_URL: serverUrl,
-      AGENT_TOKEN: "agent-token-for-test",
+      AGENT_TOKEN: options.token ?? "agent-token-for-test",
       NAME: "test-host",
       PORT: String(localPort),
       LOG_LEVEL: "error",
@@ -457,7 +463,7 @@ export function startDaemon(host: Host, options: DaemonOptions = {}): Daemon {
     async stop() {
       daemon.kill("SIGTERM");
       await daemon.status;
-      await server.shutdown();
+      host.server.handle(undefined);
     },
   };
 }

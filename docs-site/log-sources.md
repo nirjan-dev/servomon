@@ -34,6 +34,8 @@ If the user can't read Docker or the journal, `logs scan` reports unavailable co
 
 Directly granting capture permission starts Off. Every change of exposure creates a new grant, so a source shared again starts Off and never resumes an earlier session. Captured output is kept on the server for up to 24 hours, and every operator of the server can read it.
 
+Direct grants permit capture only for the approved destination and enrollment. If you set up sharing before enrolling, set `SERVER_URL` first: the first enrollment at that destination binds the grant. After changing destination or enrolling again, share the source again to grant content access. Unbound grants created by older releases also need explicit re-sharing; until then the source stays List only.
+
 `share` requires the level flag. New or widened sharing needs an exact source from the current scan; a downgrade can use a stored ID. `manage` (`list`, `timed`, `capture`, `hide` with row numbers) and `share` show a preview before applying. Changes apply all at once or not at all: if another change was applied since the preview, or a source being widened no longer exists (for example, its container was recreated), nothing changes.
 
 `remove` uses the stored source ID, so it works while Docker or the server is unavailable. It stops a running capture of that source on the host within seconds, without waiting for the server. A later scan never brings a removed source back; share it again to list it. Removing a source doesn't delete the container, its own logs or anything Servomon already stored.
@@ -84,7 +86,7 @@ On a source the host permits, **Debug** (in **Logs › Sources** and in the Brow
 
 Capture doesn't need the browser to stay open, change application verbosity or restart a workload. It never backfills before the session starts, and an expired Debug session never restarts on its own. Each reader holds a run lease of at most 60 seconds, renewed on sync. A disconnected host stops reading at lease expiry. **Stop now** fences uploads at the server immediately; **Stop pending on host** means the host hasn't confirmed that stop yet.
 
-Browse shows known gaps after a lease lapses. If an authorized Always or unexpired Debug capture resumes, the missed interval ends at the next successful sync. If the lease already lapsed before Stop or the Debug deadline, the interval ends at Stop or the deadline instead. The gap is not backfilled. These intervals are based on lease times, not proof that everything before the lease expired arrived: an unreachable agent can lose unsent logs even before the lease lapses.
+Browse shows known gaps after a lease lapses. If an authorized Always or unexpired Debug capture resumes, the missed interval ends at the next successful sync. If the lease already lapsed before Stop, host revocation, container replacement or the Debug deadline, the interval ends when the capture ends instead. The gap is not backfilled, even if the agent restarts while offline. These intervals are based on lease times, not proof that everything before the lease expired arrived: an unreachable agent can lose unsent logs even before the lease lapses.
 
 The agent reads stdout and stderr (or the combined TTY stream) through the Docker Engine. For selected service units it collects normal journal context, and for the kernel it collects warnings and worse. Journal capture skips container records from Docker's journald driver to avoid duplicate collection. It starts at the journal tail and resumes from the last acknowledged cursor while its lease remains valid. If rotation invalidates that cursor, the agent marks a gap and tries up to 200 entries from the last 15 minutes, never earlier than the session start. After a lease lapse it follows the live tail instead of using the old cursor.
 
@@ -115,7 +117,7 @@ Browse shows the time range actually retained, charged record bytes, measured lo
 | Age | Up to 24 hours from **server receipt**, with no minimum retained row count. |
 | Charged record bytes | 16 MiB per enrollment and 64 MiB across the server, including record overhead. |
 | Debug | At most 4 MiB per enrollment and 16 MiB across the server, **inside** the limits above. Oldest Debug records rotate first; Debug cannot evict eligible Always evidence. Always also rotates when it exhausts its own allowance. |
-| Host buffering | 8 KiB per line, 64 KiB per batch, and a 1 MiB memory-only queue per agent. Bursts can drop records; there is no log spool on disk. |
+| Host buffering | 8 KiB per line, 64 KiB per batch, and a 1 MiB memory-only queue per agent. Debug cannot fill capacity reserved for Always. Bursts can drop records, and reported drops don't require the source to emit another line. There is no log spool on disk. |
 | Log files | 96 MiB SQLite database ceiling and 128 MiB operating budget including WAL and sidecars. |
 | Shared volume | 128 MiB free-space reserve, plus 4 MiB of write headroom. Admission can pause below 132 MiB free. |
 
