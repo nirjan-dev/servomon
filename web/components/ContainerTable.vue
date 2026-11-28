@@ -1,5 +1,7 @@
 <script lang="ts">
 export type ContainerRow = {
+  /** Short (12-character) container ID from the metrics. */
+  id: string;
   name: string;
   state: string;
   cpu: number | null;
@@ -15,7 +17,8 @@ import { h, resolveComponent } from "vue";
 import type { TableColumn } from "@nuxt/ui";
 import type { ContainerInfo } from "../../shared/types";
 import { compareMetric, displayMiB, formatPercent, parsePercent, parseQuantity } from "~/utils/metrics";
-const props = defineProps<{ containers: ContainerInfo[] }>();
+// `logLinks`: Browse links keyed by short container ID, for containers the host lists for logs.
+const props = defineProps<{ containers: ContainerInfo[]; logLinks?: Record<string, string> }>();
 // Keyed by container name; the page pauses table updates while anything is selected.
 const selection = defineModel<Record<string, boolean>>("selection", { required: true });
 const emit = defineEmits<{ command: [action: DockerAction, rows: ContainerRow[]] }>();
@@ -41,6 +44,7 @@ const rows = computed<ContainerRow[]>(() => {
   const id = (sorting.value[0]?.id ?? "cpu") as SortId;
   return props.containers
     .map((c) => ({
+      id: c.id,
       name: c.name,
       state: c.state,
       cpu: parsePercent(c.cpuUsed),
@@ -137,6 +141,26 @@ const columns: TableColumn<ContainerRow>[] = [
     meta: {
       class: { th: "hidden text-end sm:table-cell", td: "hidden text-end tabular-nums sm:table-cell" },
     },
+  },
+  {
+    id: "logs",
+    // Outside the selection and bulk controls; only containers the host lists get a link.
+    header: () => h("span", { class: "sr-only" }, "Logs"),
+    cell: ({ row }) => {
+      const to = props.logLinks?.[row.original.id];
+      return to
+        ? h(UButton, {
+          to,
+          label: "Logs",
+          icon: "i-lucide-scroll-text",
+          color: "neutral",
+          variant: "ghost",
+          size: "xs",
+          "aria-label": `Logs of ${row.original.name}`,
+        })
+        : h("span", { class: "text-xs text-dimmed", title: "Not shared for logs on this host" }, "—");
+    },
+    meta: { class: { th: "w-16", td: "w-16 text-end" } },
   },
 ];
 </script>

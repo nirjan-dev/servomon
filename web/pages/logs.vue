@@ -4,6 +4,7 @@ import type { NavigationMenuItem } from "@nuxt/ui";
 // Logs shell: one sidebar destination; each view is a child route
 // (pages/logs/<view>.vue) listed here.
 const views: NavigationMenuItem[] = [
+  { label: "Browse", icon: "i-lucide-text-search", to: "/logs/browse" },
   { label: "Sources", icon: "i-lucide-list-tree", to: "/logs/sources" },
 ];
 </script>

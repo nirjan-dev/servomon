@@ -1,5 +1,5 @@
 <script setup lang="ts">
-definePageMeta({ redirect: "/logs/sources" });
+definePageMeta({ redirect: "/logs/browse" });
 </script>
 
 <template>
