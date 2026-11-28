@@ -115,13 +115,20 @@ test("denial does not grant access and reusable approval starts Off and can be w
   assert.deepEqual((await sync(base, host, { [first]: reusable.request })).body.sessions, []);
   assert.equal((await catalog(base, first)).accessRequest.status, "approved-reusable");
   assert.equal((await catalog(base, first)).allowAlways, true);
+  const settings = await call(base, "/api/logs/attention/settings", {
+    method: "PUT", auth: BASIC, json: { system: "host", source: first, format: "json" },
+  });
+  assert.equal(settings.status, 200, "reviewed reusable grants support Docker attention opt-in");
+  const format = async () => (await call(base, "/api/logs/attention/settings?system=host", { auth: BASIC })).body.formats[first];
   assert.equal((await capture(base, sibling, "always")).status, 403);
   assert.equal((await capture(base, first, "debug")).status, 200);
   await capture(base, first, "off");
   assert.equal((await capture(base, first, "always")).status, 200, "granted for later captures");
   assert.equal((await sync(base, host, { [first]: reusable.request })).body.sessions[0].mode, "always");
+  assert.equal(await format(), "json", "sync retains attention format under the same reviewed grant");
   assert.deepEqual((await sync(base, host)).body.sessions, []);
   assert.equal((await catalog(base, first)).accessRequest.status, "revoked");
+  assert.equal(await format(), undefined, "revocation removes the bound attention format");
   assert.deepEqual((await sync(base, host, { [first]: reusable.request })).body.sessions, []);
   assert.equal((await capture(base, first, "always")).status, 403, "stale grant cannot restore access");
   const audits = await auditLines(dataDir);

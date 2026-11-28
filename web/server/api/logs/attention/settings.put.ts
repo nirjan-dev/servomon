@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { findAgentBySystem } from "../../../utils/agentStore";
 import { authenticate } from "../../../utils/auth";
-import { currentSource, DOCKER_SOURCE_ID } from "../../../utils/logSources";
+import { currentSource, DOCKER_SOURCE_ID, reviewedCaptureGrant } from "../../../utils/logSources";
 import { logStore } from "../../../utils/logStore";
 
 const system = z.string().max(64).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
@@ -17,8 +17,9 @@ export default defineEventHandler(async (event) => {
   if ("source" in settings) {
     const source = await currentSource(settings.system, settings.source);
     if (!source) throw createError({ statusCode: 404, statusMessage: "Source not listed by this system" });
-    if (!source.grant) throw createError({ statusCode: 403, statusMessage: "Host does not allow capture for this source" });
-    await logStore.setAttentionFormat({ ...settings, agentId: source.agentId, grant: source.grant });
+    const grant = source.grant ?? await reviewedCaptureGrant(source);
+    if (!grant) throw createError({ statusCode: 403, statusMessage: "Host does not allow capture for this source" });
+    await logStore.setAttentionFormat({ ...settings, agentId: source.agentId, grant });
   } else {
     if (!(await findAgentBySystem(settings.system))) throw createError({ statusCode: 404, statusMessage: "System not enrolled" });
     await logStore.setAttentionNotifications(settings.system, settings.notifications);

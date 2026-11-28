@@ -147,12 +147,22 @@ export async function saveInventory(agent: AgentPrincipal, inventory: InventoryS
   return syncedAt;
 }
 
+type CurrentSource = SyncedSource & { agentId: string; reviewDestination?: string };
+
 /** The current enrollment's synced source, or null when the system or source is not listed. */
-export async function currentSource(system: string, id: string): Promise<(SyncedSource & { agentId: string; reviewDestination?: string }) | null> {
+export async function currentSource(system: string, id: string): Promise<CurrentSource | null> {
   const stored = await storage().getItem(system);
   if (!stored || !(await getAgent(stored.agentId))) return null;
   const source = stored.sources.find((s) => s.id === id);
   return source ? { ...source, agentId: stored.agentId, reviewDestination: stored.reviewDestination } : null;
+}
+
+export function reviewedCaptureGrant(source: CurrentSource): Promise<string | null> {
+  return source.approval && source.reviewDestination
+    ? logStore.reusableAccess({
+        agentId: source.agentId, source: source.id, destination: source.reviewDestination, approval: source.approval,
+      })
+    : Promise.resolve(null);
 }
 
 /** Every enrolled system with its current enrollment's inventory and captures, sorted by system name. */

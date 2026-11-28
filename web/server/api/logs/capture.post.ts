@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { authenticate } from "../../utils/auth";
-import { ALLOW_ALWAYS, currentSource, DEBUG_MINUTES, SOURCE_ID } from "../../utils/logSources";
+import { ALLOW_ALWAYS, currentSource, DEBUG_MINUTES, reviewedCaptureGrant, SOURCE_ID } from "../../utils/logSources";
 import { logStore } from "../../utils/logStore";
 
 // Operator-only (middleware, CSRF-checked): sets a source's capture mode.
@@ -38,15 +38,10 @@ export default defineEventHandler(async (event) => {
     if (ended) await audit({ event: "log-capture-stopped", actor, system, source: id });
     return { capture: null };
   }
-  const reviewedGrant = source.approval && source.reviewDestination
-    ? await logStore.reusableAccess({
-        agentId: source.agentId, source: id, destination: source.reviewDestination, approval: source.approval,
-      })
-    : null;
+  const reviewedGrant = await reviewedCaptureGrant(source);
   const grant = source.grant ?? reviewedGrant;
   const access = reviewedGrant ? "capture" : source.access;
   const review = reviewedGrant ? { reviewed: true as const, destination: source.reviewDestination } : {};
-
 
   if (parsed.data.mode === "always") {
     if (!grant || !ALLOW_ALWAYS[access]) {
