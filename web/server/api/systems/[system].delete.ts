@@ -16,6 +16,7 @@ export default defineEventHandler(async (event) => {
   }
   const agent = await findAgentBySystem(system);
   if (agent) {
+    await logStore.removeAgent(agent.agentId);
     await removeAgent(agent.agentId);
     closeAgentSockets(agent.agentId);
   }

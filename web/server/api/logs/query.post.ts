@@ -24,6 +24,7 @@ const bodySchema = z
     text: z.string().max(256).optional(),
     before: z.number().int().positive().optional(),
     after: z.number().int().nonnegative().optional(),
+    cursorGeneration: z.number().int().nonnegative().optional(),
     around: z.number().int().positive().optional(),
     limit: z.number().int().positive().optional(),
   })
@@ -36,13 +37,15 @@ export default defineEventHandler(async (event) => {
   setHeader(event, "Cache-Control", "no-store");
   try {
     if (around !== undefined) return await logStore.context({ system: filters.system, around, count: CONTEXT_COUNT });
-    return await logStore.query({
+    const page = await logStore.query({
       ...filters,
       text: filters.text?.trim() || undefined,
       limit: Math.min(limit ?? PAGE_LIMIT, PAGE_LIMIT),
       scanLimit: SCAN_LIMIT,
       maxBytes: PAGE_BYTES,
     });
+    if (!page) throw createError({ statusCode: 409, statusMessage: "Log history was purged; reload this view" });
+    return page;
   } catch (error) {
     if (error instanceof LogStoreBusy) throw createError({ statusCode: 503, statusMessage: "Log store busy" });
     throw error;

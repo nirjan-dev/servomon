@@ -22,6 +22,9 @@ export type CaptureSession = {
   grant: string;
   mode: CaptureMode;
   startedAt: number;
+  /** Purge transport generations retain the logical run identity and start. */
+  runId: string | null;
+  readFrom: number | null;
   until: number | null;
   leaseUntil: number;
   endedAt: number | null;
@@ -72,6 +75,7 @@ export type LogEntry = {
 };
 
 export type QueryArgs = {
+  cursorGeneration?: number;
   system: string;
   source?: string;
   from?: number;
@@ -84,21 +88,49 @@ export type QueryArgs = {
   limit: number;
 };
 
-export type QueryPage = { entries: LogEntry[]; older: number | null; newer: number | null; partial: boolean; newest: number };
+export type QueryPage = { entries: LogEntry[]; older: number | null; newer: number | null; partial: boolean; newest: number; cursorGeneration: number };
 
 export type RetainedSource = {
   source: string;
   name: string | null;
   entries: number;
-  oldest: number;
-  newest: number;
+  bytes: number;
+  oldest: number | null;
+  newest: number | null;
   dropped: number;
+  storageDropped: number;
+  pressureDropped: number;
   lastBatchAt: number | null;
   gaps: CoverageGap[];
 };
 
+export type StoragePressure = "free-space" | "physical-budget" | "database-budget";
+type RetainedReport = {
+  sources: RetainedSource[];
+  erasures: { source: string; cursor: number }[];
+  storage: {
+    mainBytes: number;
+    physicalBytes: number;
+    freeBytes: number;
+    reserveBytes: number;
+    limitBytes: number;
+    pressure: StoragePressure | null;
+  };
+};
+
 /** The log store is overloaded; callers answer 503 rather than queue without bound. */
 export class LogStoreBusy extends Error {}
+
+export class LogStoragePressure extends Error {
+  readonly statusCode = 507;
+  readonly statusMessage = "Log storage under pressure";
+  readonly data: { pressure: StoragePressure };
+
+  constructor(pressure: StoragePressure) {
+    super("Log storage under pressure");
+    this.data = { pressure };
+  }
+}
 
 type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void };
 
@@ -118,11 +150,12 @@ async function ensureWorker(): Promise<Worker> {
   if (worker) return worker;
   const path = resolve(process.env.SERVOMON_DATA_DIR ?? "./data", "logs", "logs.db");
   const started = new Worker(source, { eval: true, workerData: { path } });
-  started.on("message", ({ id, result, error }: { id: number; result?: unknown; error?: string }) => {
+  started.on("message", ({ id, result, error, pressure }: { id: number; result?: unknown; error?: string; pressure?: StoragePressure }) => {
     const request = pending.get(id);
     if (!request) return;
     pending.delete(id);
-    if (error !== undefined) request.reject(new Error(`log store: ${error}`));
+    if (pressure) request.reject(new LogStoragePressure(pressure));
+    else if (error !== undefined) request.reject(new Error(`log store: ${error}`));
     else request.resolve(result);
   });
   started.on("error", (error) => {
@@ -149,16 +182,17 @@ async function request<T>(op: string, args: Record<string, unknown> = {}): Promi
 }
 
 export const logStore = {
+  admission: () => request<null>("admission", { maxAgeMs: LOG_MAX_AGE_MS }),
   startSession: (
     args: Pick<CaptureSession, "agentId" | "system" | "source" | "name" | "grant" | "mode"> & { id: string; durationMs: number | null },
-  ) => request<{ conflict: boolean; session: CaptureSession }>("startSession", args),
+  ) => request<{ conflict: boolean; session: CaptureSession; retired?: never } | { retired: true }>("startSession", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
   endSession: (args: { agentId: string; source: string; reason: SessionEndReason }) => request<{ ended: boolean }>("endSession", args),
   syncSessions: (args: {
     agentId: string;
     sources?: { id: string; name: string; state: string; access?: string; replacedBy?: string }[];
     grants: [source: string, grant: string][];
     captures?: { session: string; state: Exclude<AppliedState, "pending">; reason?: string }[];
-  }) => request<CaptureSession[]>("syncSessions", args),
+  }) => request<CaptureSession[]>("syncSessions", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
   activeSessions: (agentIds: string[]) => request<CaptureSession[]>("activeSessions", { agentIds }),
   catalogOverlay: (agents: { agentId: string; system: string }[]) =>
     request<{
@@ -176,14 +210,19 @@ export const logStore = {
     dropped: number;
     gap?: string | null;
     records: IngestRecord[];
-  }) => request<{ status: "accepted" | "duplicate" | "inactive"; accepted: number }>("ingest", args),
+  }) => request<
+    | { status: "accepted"; accepted: number; storageDropped: number }
+    | { status: "duplicate" | "inactive"; accepted: 0 }
+    | { status: "pressure"; accepted: 0; pressure: StoragePressure }
+  >("ingest", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
   query: (args: QueryArgs & { scanLimit: number; maxBytes: number }) =>
-    request<QueryPage>("query", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
+    request<QueryPage | null>("query", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
   context: (args: { system: string; around: number; count: number }) =>
     request<{ entries: LogEntry[]; focus: number | null }>("context", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
-  retained: (system: string) => request<RetainedSource[]>("retained", { system, maxAgeMs: LOG_MAX_AGE_MS }),
-  cleanup: (limit: number) =>
-    request<{ records: number; batches: number; sessions: number; more: boolean }>("cleanup", { limit, maxAgeMs: LOG_MAX_AGE_MS }),
+  retained: (system: string) => request<RetainedReport>("retained", { system, maxAgeMs: LOG_MAX_AGE_MS }),
+  cleanup: (limit: number) => request<{ records: number; more: boolean }>("cleanup", { limit, maxAgeMs: LOG_MAX_AGE_MS }),
+  purgeSource: (system: string, source: string) => request<{ records: number; continuing: boolean }>("purgeSource", { system, source }),
+  removeAgent: (agentId: string) => request<null>("removeAgent", { agentId }),
   deleteSystem: (system: string) => request<{ records: number }>("deleteSystem", { system }),
   async close(): Promise<void> {
     if (!worker) return;
@@ -193,8 +232,8 @@ export const logStore = {
   },
 };
 
-/** Expires rows past the age cap in bounded transactions (at most `rounds` of `limit` rows per table). */
-export async function expireLogs(limit = 5000, rounds = 20): Promise<number> {
+/** Trims expired and over-budget rows in bounded transactions. */
+export async function expireLogs(limit = 128, rounds = 20): Promise<number> {
   let removed = 0;
   for (let round = 0; round < rounds; round++) {
     const result = await logStore.cleanup(limit);

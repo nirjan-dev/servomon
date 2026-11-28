@@ -2,7 +2,7 @@ import { z } from "zod";
 import { getAgent } from "../../utils/agentStore";
 import type { AgentPrincipal } from "../../utils/auth";
 import { SOURCE_ID } from "../../utils/logSources";
-import { LogStoreBusy, logStore } from "../../utils/logStore";
+import { LogStoragePressure, LogStoreBusy, logStore } from "../../utils/logStore";
 
 // Agent-only (middleware): one bounded batch of records captured for an
 // active session of this agent. The batch ID makes retries idempotent: a
@@ -86,6 +86,11 @@ export default defineEventHandler(async (event) => {
     throw error;
   }
   if (result.status === "inactive") throw createError({ statusCode: 409, statusMessage: "Capture session is not active" });
+  if (result.status === "pressure") throw new LogStoragePressure(result.pressure);
   setHeader(event, "Cache-Control", "no-store");
-  return { accepted: result.accepted, duplicate: result.status === "duplicate" };
+  return {
+    accepted: result.accepted,
+    duplicate: result.status === "duplicate",
+    ...(result.status === "accepted" && result.storageDropped > 0 ? { storageDropped: result.storageDropped } : {}),
+  };
 });

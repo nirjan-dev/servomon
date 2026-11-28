@@ -54,6 +54,7 @@ export default defineEventHandler(async (event) => {
       mode: "always",
       durationMs: null,
     });
+    if (started.retired) throw createError({ statusCode: 404, statusMessage: "Agent not found" });
     if (started.conflict) throw createError({ statusCode: 409, statusMessage: "This source is already being captured" });
     await audit({ event: "log-capture-started", actor, system, source: id, mode: "always" });
     const { session, mode, startedAt, until, applied, reason } = started.session;
@@ -75,6 +76,7 @@ export default defineEventHandler(async (event) => {
     mode: "debug",
     durationMs: minutes * 60_000,
   });
+  if (started.retired) throw createError({ statusCode: 404, statusMessage: "Agent not found" });
   if (started.conflict) throw createError({ statusCode: 409, statusMessage: "This source is already being captured" });
   await audit({ event: "log-capture-started", actor, system, source: id, mode: "debug", minutes });
   const { session, mode, startedAt, until, applied, reason } = started.session;

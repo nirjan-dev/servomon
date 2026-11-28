@@ -67,4 +67,12 @@ Docker severity comes only from a structured level in the line (JSON `level`/`se
 
 The **Logs** button on a system page opens Browse for that system; the **Logs** link on a container row opens it for that exact container, if the host lists it.
 
-Deleting a system from the dashboard also deletes its log source list and its captured logs.
+## Retention, storage pressure and purging
+
+Browse shows the time range actually retained, charged record bytes, measured log files and recent drops. History is **up to** 24 hours from server receipt. The server retains up to 16 MiB per enrollment and 64 MiB for the fleet. Debug has at most one quarter of both allowances; its oldest records rotate first and Debug cannot evict eligible Always evidence. Always also rotates when it exhausts its allowance.
+
+Log storage pauses new writes before reaching the 96 MiB database ceiling, 128 MiB operating budget or 128 MiB free-space reserve on the shared volume. Browse reports the limit in use and recent refusals; those observations are best effort and do not survive server restarts. Log writes resume automatically when enough space returns. Metrics, login and enrollment do not share the log write gate.
+
+To erase one source, pick it in **Logs › Browse**, choose **Purge this source's retained history**, and confirm the exact system and source ID. This removes its retained logs and associated attention evidence from Servomon, not other sources, host logs, backups or exports. Purge does not change host grants or capture mode. An active capture resumes with fresh output when the host checks in; use **Stop now** separately to stop future collection.
+
+Removing an enrollment refuses future uploads but preserves retained history. Deleting a system also deletes its source inventory, retained log data, associated log policies and attention evidence across its enrollments. Retired capture IDs and their host checkpoints cannot be reused.

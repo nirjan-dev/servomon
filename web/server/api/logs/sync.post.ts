@@ -26,6 +26,7 @@ export default defineEventHandler(async (event) => {
   const parsed = inventorySyncSchema.safeParse(body);
   if (!parsed.success) throw createError({ statusCode: 400, statusMessage: "Invalid inventory" });
 
+  await logStore.admission();
   const syncedAt = await saveInventory(agent, parsed.data);
   if (syncedAt === null) throw createError({ statusCode: 401, statusMessage: "Authentication required" });
   const sessions = await logStore.syncSessions({
@@ -44,7 +45,9 @@ export default defineEventHandler(async (event) => {
       session: s.session,
       grant: s.grant,
       mode: s.mode,
-      startedAt: s.startedAt,
+      // Older agents only know startedAt; give them the replay cutoff.
+      startedAt: s.readFrom ?? s.startedAt,
+      ...(s.runId ? { runId: s.runId, runStartedAt: s.startedAt } : {}),
       until: s.until,
       leaseUntil: s.leaseUntil,
     })),

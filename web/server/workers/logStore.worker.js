@@ -7,14 +7,33 @@
 // and short, and the reply is { id, result } or { id, error }. The caller
 // passes `now` with every request: the server has one clock.
 "use strict";
-const { mkdirSync } = require("node:fs");
-const { dirname } = require("node:path");
+const { randomUUID } = require("node:crypto");
+const { mkdirSync, readdirSync, statSync, statfsSync } = require("node:fs");
+const { dirname, join } = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
 const { parentPort, workerData } = require("node:worker_threads");
 
-mkdirSync(dirname(workerData.path), { recursive: true });
+const directory = dirname(workerData.path);
+mkdirSync(directory, { recursive: true });
 const db = new DatabaseSync(workerData.path);
+const MiB = 1024 * 1024;
+const AGENT_BYTES = 16 * MiB;
+const FLEET_BYTES = 64 * MiB;
+const DATABASE_BYTES = 96 * MiB;
+const OPERATING_BYTES = 128 * MiB;
+const FREE_RESERVE = 128 * MiB;
+// Reserve room for dirty SQLite pages, indexes, WAL frames and the checkpoint,
+// not just wire bytes. The batch transport limits still apply independently.
+const WRITE_HEADROOM = 4 * MiB;
+const PRUNE_LIMIT = 128;
+const RECORD_OVERHEAD = 128;
+const pageSize = db.prepare("PRAGMA page_size").get().page_size;
 db.exec(`
+  PRAGMA auto_vacuum = INCREMENTAL;
+  PRAGMA max_page_count = ${Math.floor(DATABASE_BYTES / pageSize)};
+  PRAGMA journal_size_limit = ${MiB};
+  PRAGMA wal_autocheckpoint = 256;
+  PRAGMA temp_store = MEMORY;
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
   PRAGMA busy_timeout = 2000;
@@ -90,6 +109,10 @@ for (const sql of [
   "ALTER TABLE sessions ADD COLUMN replaced_by TEXT",
   "ALTER TABLE batches ADD COLUMN gap TEXT",
   "ALTER TABLE records ADD COLUMN meta TEXT",
+  "ALTER TABLE sessions ADD COLUMN run_id TEXT",
+  "ALTER TABLE sessions ADD COLUMN read_from INTEGER",
+  "ALTER TABLE batches ADD COLUMN storage_dropped INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE records ADD COLUMN capture_mode TEXT",
 ]) {
   try {
     db.exec(sql);
@@ -105,9 +128,127 @@ function transaction(fn) {
     db.exec("COMMIT");
     return result;
   } catch (error) {
-    db.exec("ROLLBACK");
+    // SQLITE_FULL may already have rolled back the entire transaction.
+    if (db.isTransaction) db.exec("ROLLBACK");
     throw error;
   }
+}
+
+// Store one raw record only. Charge capture mode at receipt; older records
+// use their session's immutable mode. Repair counters once on upgrade;
+// triggers keep accounting atomic with every insert, eviction and erasure.
+const hasTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?");
+const charge = (r) =>
+  `(${r}.bytes + ${RECORD_OVERHEAD} + length(CAST(${r}.system AS BLOB)) + length(${r}.source) + coalesce(length(CAST(${r}.meta AS BLOB)), 0))`;
+const always = (r) => `coalesce(${r}.capture_mode, (SELECT mode FROM sessions WHERE id = ${r}.session), 'always') <> 'debug'`;
+function usageTrigger(event, row, sign) {
+  return `
+    CREATE TRIGGER IF NOT EXISTS log_usage_${event} AFTER ${event} ON records BEGIN
+      INSERT INTO log_usage (scope, always_bytes, debug_bytes)
+      SELECT scope, is_always * cost, (1 - is_always) * cost
+      FROM (SELECT ${always(row)} AS is_always, ${sign}${charge(row)} AS cost)
+      CROSS JOIN (SELECT ${row}.agent_id AS scope UNION ALL SELECT '') WHERE true
+      ON CONFLICT (scope) DO UPDATE SET
+        always_bytes = always_bytes + excluded.always_bytes, debug_bytes = debug_bytes + excluded.debug_bytes;
+      DELETE FROM log_usage WHERE scope = ${row}.agent_id AND always_bytes = 0 AND debug_bytes = 0;
+    END;`;
+}
+transaction(() => {
+  const upgrade = !hasTable.get("log_usage");
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS records_mode ON records (capture_mode, seq);
+    CREATE INDEX IF NOT EXISTS records_agent_mode ON records (agent_id, capture_mode, seq);
+    CREATE INDEX IF NOT EXISTS records_session ON records (session);
+    CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions (ended_at, until);
+    CREATE TABLE IF NOT EXISTS log_usage (
+      scope TEXT PRIMARY KEY,
+      always_bytes INTEGER NOT NULL,
+      debug_bytes INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS log_purges (
+      system TEXT NOT NULL,
+      source TEXT NOT NULL,
+      cursor INTEGER NOT NULL,
+      purged_at INTEGER NOT NULL,
+      PRIMARY KEY (system, source)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS log_purges_age ON log_purges (purged_at);
+    CREATE TABLE IF NOT EXISTS log_retired_enrollments (
+      agent_id TEXT PRIMARY KEY,
+      retired_at INTEGER NOT NULL
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS log_retired_age ON log_retired_enrollments (retired_at);
+    ${usageTrigger("insert", "NEW", "")}
+    ${usageTrigger("delete", "OLD", "-")}
+  `);
+  if (upgrade) db.exec(`
+    INSERT INTO log_usage
+    SELECT agent_id, sum(is_always * cost), sum((1 - is_always) * cost)
+    FROM (SELECT r.agent_id, ${always("r")} AS is_always, ${charge("r")} AS cost FROM records r)
+    GROUP BY agent_id;
+    INSERT INTO log_usage
+    SELECT '', coalesce(sum(always_bytes), 0), coalesce(sum(debug_bytes), 0) FROM log_usage;
+  `);
+});
+
+const pageCount = db.prepare("PRAGMA page_count");
+const freePages = db.prepare("PRAGMA freelist_count");
+function diskUsage() {
+  let physicalBytes = 0;
+  let mainBytes = 0;
+  for (const name of readdirSync(directory)) {
+    const size = statSync(join(directory, name), { throwIfNoEntry: false })?.size ?? 0;
+    physicalBytes += size;
+    if (name === "logs.db") mainBytes = size;
+  }
+  const disk = statfsSync(directory);
+  const freeBytes = disk.bavail * disk.bsize;
+  const usedPages = pageCount.get().page_count - freePages.get().freelist_count;
+  const pressure = freeBytes < FREE_RESERVE + WRITE_HEADROOM ? "free-space"
+    : physicalBytes >= OPERATING_BYTES - WRITE_HEADROOM ? "physical-budget"
+    : usedPages * pageSize >= DATABASE_BYTES - WRITE_HEADROOM ? "database-budget"
+    : null;
+  return { mainBytes, physicalBytes, freeBytes, reserveBytes: FREE_RESERVE, limitBytes: OPERATING_BYTES, pressure };
+}
+
+const truncateWal = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)");
+function checkpoint(usage) {
+  // A checkpoint can extend the main file by pages still in WAL. No vacuum
+  // or forced checkpoint on a shared filesystem already below its reserve.
+  if (usage.freeBytes >= FREE_RESERVE + WRITE_HEADROOM) truncateWal.get();
+}
+
+// Disk refusal cannot persist a batch or a counter. Bound observations in
+// memory, count distinct rejected IDs, and forget them after recovery/expiry.
+const pressureDrops = new Map();
+const PRESSURE_BATCHES = 4096;
+function notePressure(a, row) {
+  const key = `${a.agentId}:${a.batch}`;
+  if (pressureDrops.has(key)) return;
+  if (pressureDrops.size >= PRESSURE_BATCHES) pressureDrops.delete(pressureDrops.keys().next().value);
+  pressureDrops.set(key, { system: row.system, source: row.source, agentId: a.agentId, count: a.records.length, at: a.now });
+}
+
+function pressureBySource(system, floor) {
+  const sources = new Map();
+  for (const item of pressureDrops.values()) {
+    if (item.system === system && item.at >= floor) sources.set(item.source, (sources.get(item.source) ?? 0) + item.count);
+  }
+  return sources;
+}
+
+function clearPressure(system, source) {
+  for (const [key, item] of pressureDrops) {
+    if (item.system === system && (source == null || item.source === source)) pressureDrops.delete(key);
+  }
+}
+
+// These tables can be installed by later log-store features. Erasure owns
+// their lifecycle regardless of which migrations are present on this disk.
+function deleteOptional(table, system, source) {
+  if (!hasTable.get(table)) return;
+  if (source == null) db.prepare(`DELETE FROM ${table} WHERE system = ?`).run(system);
+  else db.prepare(`DELETE FROM ${table} WHERE system = ? AND source = ?`).run(system, source);
 }
 
 const ACTIVE = "ended_at IS NULL AND (until IS NULL OR until > ?)";
@@ -122,6 +263,8 @@ function session(row) {
     grant: row.grant_id,
     mode: row.mode,
     startedAt: row.started_at,
+    runId: row.run_id ?? null,
+    readFrom: row.read_from ?? null,
     until: row.until ?? null,
     leaseUntil: row.lease_until ?? (row.until ?? row.started_at + LEASE_MS),
     endedAt: row.ended_at ?? null,
@@ -176,7 +319,7 @@ const statements = {
   applied: db.prepare("UPDATE sessions SET applied = ?, applied_reason = ? WHERE id = ?"),
   batch: db.prepare("SELECT 1 FROM batches WHERE agent_id = ? AND id = ?"),
   insertBatch: db.prepare(
-    "INSERT INTO batches (agent_id, id, session, received_at, records, dropped, gap) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO batches (agent_id, id, session, received_at, records, dropped, gap, storage_dropped) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
   ),
   insertGap: db.prepare(
     "INSERT INTO gaps (system, agent_id, source, session, from_at, to_at, reason) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -185,14 +328,15 @@ const statements = {
     "SELECT source, session, from_at, to_at, reason FROM gaps WHERE system = ? AND to_at >= ? ORDER BY from_at DESC LIMIT 200",
   ),
   droppedOfSystem: db.prepare(
-    `SELECT s.source AS source, coalesce(sum(b.dropped), 0) AS dropped, max(b.received_at) AS last_batch_at
+    `SELECT s.source AS source, max(s.name) AS name, sum(b.dropped) AS dropped, sum(b.storage_dropped) AS storage_dropped,
+       max(CASE WHEN b.records > 0 THEN b.received_at END) AS last_batch_at
      FROM batches b JOIN sessions s ON s.id = b.session
      WHERE s.system = ? AND b.received_at >= ? GROUP BY s.source`,
   ),
   sessionById: db.prepare(`SELECT * FROM sessions WHERE id = ? AND agent_id = ? AND source = ? AND ${ACTIVE}`),
   insertRecord: db.prepare(
-    `INSERT INTO records (system, agent_id, source, session, received_at, source_time, stream, severity, message, truncated, bytes, meta)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO records (system, agent_id, source, session, received_at, source_time, stream, severity, message, truncated, bytes, meta, capture_mode)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ),
   newest: db.prepare("SELECT max(seq) AS seq FROM records WHERE system = ?"),
   record: db.prepare(`SELECT ${ENTRY_COLUMNS} FROM records WHERE system = ? AND seq = ? AND received_at >= ?`),
@@ -203,7 +347,7 @@ const statements = {
     `SELECT ${ENTRY_COLUMNS} FROM records WHERE system = ? AND source = ? AND seq > ? AND received_at >= ? ORDER BY seq ASC LIMIT ?`,
   ),
   retained: db.prepare(
-    `SELECT r.source AS source, count(*) AS entries, min(r.received_at) AS oldest, max(r.received_at) AS newest,
+    `SELECT r.source AS source, count(*) AS entries, sum(${charge("r")}) AS bytes, min(r.received_at) AS oldest, max(r.received_at) AS newest,
        (SELECT s.name FROM sessions s WHERE s.system = r.system AND s.source = r.source ORDER BY s.started_at DESC LIMIT 1) AS name
      FROM records r WHERE r.system = ? AND r.received_at >= ? GROUP BY r.source ORDER BY newest DESC`,
   ),
@@ -213,17 +357,151 @@ const statements = {
   expireBatches: db.prepare(
     "DELETE FROM batches WHERE (agent_id, id) IN (SELECT agent_id, id FROM batches WHERE received_at < ? LIMIT ?)",
   ),
-  expireSessions: db.prepare("DELETE FROM sessions WHERE ended_at IS NOT NULL AND ended_at < ? OR (ended_at IS NULL AND until IS NOT NULL AND until < ?)"),
-  expireGaps: db.prepare("DELETE FROM gaps WHERE to_at < ?"),
+  expireSessions: db.prepare(
+    `DELETE FROM sessions WHERE id IN (
+      SELECT id FROM sessions s WHERE (ended_at < ? OR (ended_at IS NULL AND until < ?))
+      AND NOT EXISTS (SELECT 1 FROM records WHERE session = s.id)
+      AND NOT EXISTS (SELECT 1 FROM batches WHERE session = s.id) LIMIT ?
+    )`,
+  ),
+  expireGaps: db.prepare("DELETE FROM gaps WHERE id IN (SELECT id FROM gaps WHERE to_at < ? LIMIT ?)"),
+  expirePurges: db.prepare("DELETE FROM log_purges WHERE (system, source) IN (SELECT system, source FROM log_purges WHERE purged_at < ? LIMIT ?)"),
+  expireRetired: db.prepare("DELETE FROM log_retired_enrollments WHERE agent_id IN (SELECT agent_id FROM log_retired_enrollments WHERE retired_at < ? LIMIT ?)"),
+  retired: db.prepare("SELECT 1 FROM log_retired_enrollments WHERE agent_id = ?"),
+  retire: db.prepare("INSERT OR IGNORE INTO log_retired_enrollments (agent_id, retired_at) VALUES (?, ?)"),
+  retireSessions: db.prepare("UPDATE sessions SET ended_at = ?, end_reason = 'revoked', stop_confirmed = 1 WHERE agent_id = ? AND ended_at IS NULL"),
+  knownSource: db.prepare("SELECT 1 FROM sessions WHERE system = ? AND source = ? LIMIT 1"),
+  usage: db.prepare("SELECT always_bytes, debug_bytes FROM log_usage WHERE scope = ?"),
+  overAgents: db.prepare(
+    "SELECT scope FROM log_usage WHERE scope <> '' AND (always_bytes + debug_bytes > ? OR debug_bytes > ?) LIMIT ?",
+  ),
+  deleteRecord: db.prepare("DELETE FROM records WHERE seq = ?"),
+  sourcePurge: db.prepare("SELECT cursor FROM log_purges WHERE system = ? AND source = ?"),
+  systemPurge: db.prepare("SELECT max(cursor) AS cursor FROM log_purges WHERE system = ?"),
+  systemPurges: db.prepare("SELECT source, cursor FROM log_purges WHERE system = ?"),
+  nextPurgeCursor: db.prepare("UPDATE sqlite_sequence SET seq = seq + 1 WHERE name = 'records' RETURNING seq"),
+  firstPurgeCursor: db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('records', 1)"),
+  savePurge: db.prepare(`INSERT INTO log_purges (system, source, cursor, purged_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT (system, source) DO UPDATE SET cursor = excluded.cursor, purged_at = excluded.purged_at`),
+  deletePurges: db.prepare("DELETE FROM log_purges WHERE system = ?"),
+  purgeRecords: db.prepare("DELETE FROM records WHERE system = ? AND source = ?"),
+  purgeBatches: db.prepare("DELETE FROM batches WHERE session IN (SELECT id FROM sessions WHERE system = ? AND source = ?)"),
+  purgeGaps: db.prepare("DELETE FROM gaps WHERE system = ? AND source = ?"),
+  purgeSessions: db.prepare("DELETE FROM sessions WHERE system = ? AND source = ? AND NOT (" + ACTIVE + ")"),
+  rotateSession: db.prepare(`UPDATE sessions SET id = ?, run_id = coalesce(run_id, id), read_from = ?,
+    applied = NULL, applied_reason = NULL WHERE id = ?`),
+  activeOfSource: db.prepare(`SELECT * FROM sessions WHERE system = ? AND source = ? AND ${ACTIVE}`),
   deleteRecords: db.prepare("DELETE FROM records WHERE system = ?"),
   deleteBatches: db.prepare("DELETE FROM batches WHERE session IN (SELECT id FROM sessions WHERE system = ?)"),
   deleteSessions: db.prepare("DELETE FROM sessions WHERE system = ?"),
   deleteGaps: db.prepare("DELETE FROM gaps WHERE system = ?"),
 };
 
+const eviction = new Map();
+for (const scope of ["agent", "fleet"]) {
+  for (const mode of ["always", "debug"]) {
+    const filter = scope === "agent" ? "r.agent_id = ? AND " : "";
+    const cols = `r.seq, ${charge("r")} AS bytes`;
+    eviction.set(`${scope}:${mode}`, db.prepare(
+      `SELECT * FROM (SELECT ${cols} FROM records r WHERE ${filter}r.capture_mode = '${mode}' ORDER BY r.seq LIMIT ?)
+       UNION ALL SELECT * FROM (SELECT ${cols} FROM records r WHERE ${filter}r.capture_mode IS NULL
+       AND (${always("r")}) = ${mode === "always" ? 1 : 0} ORDER BY r.seq LIMIT ?)
+       ORDER BY seq LIMIT ?`,
+    ));
+  }
+}
+
+function usageOf(scope) {
+  return statements.usage.get(scope) ?? { always_bytes: 0, debug_bytes: 0 };
+}
+
+function evict(scope, mode, needed, room) {
+  if (needed <= 0 || room === 0) return { bytes: 0, records: 0 };
+  const select = eviction.get(`${scope ? "agent" : "fleet"}:${mode}`);
+  const rows = scope ? select.all(scope, room, scope, room, room) : select.all(room, room, room);
+  let bytes = 0;
+  let records = 0;
+  for (const row of rows) {
+    statements.deleteRecord.run(row.seq);
+    bytes += row.bytes;
+    records++;
+    if (bytes >= needed) break;
+  }
+  return { bytes, records };
+}
+
+/** Make room oldest-first, never touching Always on behalf of Debug. */
+function pruneBudget(scope, allowance, mode, incoming, room) {
+  const { always_bytes, debug_bytes } = usageOf(scope);
+  const debugOver = debug_bytes + (mode === "debug" ? incoming : 0) - allowance / 4;
+  const totalOver = always_bytes + debug_bytes + incoming - allowance;
+  const debug = evict(scope, "debug", Math.max(debugOver, totalOver), room);
+  const remaining = totalOver - debug.bytes;
+  if (mode === "debug") return { fits: remaining <= 0 && debugOver <= debug.bytes, records: debug.records };
+  const old = remaining > 0 && debug.bytes >= debug_bytes
+    ? evict(scope, "always", remaining, room - debug.records) : { bytes: 0, records: 0 };
+  return { fits: remaining <= old.bytes && debugOver <= debug.bytes, records: debug.records + old.records };
+}
+
+function makeRoom(a, row, cutoff, bytes) {
+  const aged = Number(statements.expireRecords.run(cutoff, PRUNE_LIMIT).changes);
+  if (row.mode === "debug" &&
+      (usageOf(a.agentId).always_bytes + bytes > AGENT_BYTES || usageOf("").always_bytes + bytes > FLEET_BYTES)) return false;
+  const agent = pruneBudget(a.agentId, AGENT_BYTES, row.mode, bytes, PRUNE_LIMIT - aged);
+  if (!agent.fits) return false;
+  return pruneBudget("", FLEET_BYTES, row.mode, bytes, PRUNE_LIMIT - aged - agent.records).fits;
+}
+
+function physicallyFull(error) {
+  return error?.errcode === 13 || error?.code === "ENOSPC";
+}
+
+function relievePressure(a, storage) {
+  // Do not allocate a new WAL on a filesystem inside the reserve. External
+  // pressure only clears when space is removed elsewhere on that volume.
+  if (storage.pressure === "free-space") return storage;
+  checkpoint(storage);
+  const current = diskUsage();
+  if (current.pressure !== "database-budget") return current;
+  transaction(() => {
+    const aged = Number(statements.expireRecords.run(a.now - a.maxAgeMs, PRUNE_LIMIT).changes);
+    if (usageOf("").debug_bytes > 0) evict("", "debug", Infinity, PRUNE_LIMIT - aged);
+  });
+  checkpoint(diskUsage());
+  return diskUsage();
+}
+
+function deadlineState(row, now) {
+  if (row.ended_at == null && row.until != null && row.until <= now) {
+    row.ended_at = row.until;
+    row.end_reason = "expired";
+  }
+  return session(row);
+}
+
+function admit(a) {
+  let storage = diskUsage();
+  if (storage.pressure) storage = relievePressure(a, storage);
+  if (storage.pressure) {
+    const error = new Error("Log storage under pressure");
+    error.pressure = storage.pressure;
+    throw error;
+  }
+}
+
+const attentionEvidence = ["attention_groups", "attention_positions"];
+const systemPolicies = ["attention_formats", "attention_notifications", "log_access_requests"];
+
 const ops = {
+  admission(a) {
+    admit(a);
+    return null;
+  },
+
   /** Starts a session unless the source already has an active one. */
   startSession(a) {
+    if (statements.retired.get(a.agentId)) return { retired: true };
+    admit(a);
     return transaction(() => {
       statements.expirePastDeadline.run(a.agentId, a.now);
       const active = statements.activeFor.get(a.agentId, a.source, a.now);
@@ -254,6 +532,8 @@ const ops = {
    * had lapsed before this sync.
    */
   syncSessions(a) {
+    if (statements.retired.get(a.agentId)) return [];
+    admit(a);
     return transaction(() => {
       statements.expirePastDeadline.run(a.agentId, a.now);
       const sources = new Map((a.sources ?? []).map((s) => [s.id, s]));
@@ -316,7 +596,6 @@ const ops = {
   activeSessions(a) {
     const rows = [];
     for (const agentId of a.agentIds) {
-      statements.expirePastDeadline.run(agentId, a.now);
       rows.push(...statements.activeOfAgent.all(agentId, a.now));
     }
     return rows.map(session);
@@ -330,9 +609,8 @@ const ops = {
     const stats = [];
     const retained = [];
     for (const { agentId, system } of a.agents) {
-      statements.expirePastDeadline.run(agentId, a.now);
       active.push(...statements.activeOfAgent.all(agentId, a.now).map(session));
-      latest.push(...statements.latestOfAgent.all(agentId).map(session));
+      latest.push(...statements.latestOfAgent.all(agentId).map((row) => deadlineState(row, a.now)));
       gaps.push(
         ...statements.gapsOfSystem.all(system, floor).map((g) => ({
           system,
@@ -371,34 +649,56 @@ const ops = {
    * be active for this agent and source.
    */
   ingest(a) {
-    return transaction(() => {
-      if (statements.batch.get(a.agentId, a.batch)) return { status: "duplicate", accepted: 0 };
-      const row = statements.sessionById.get(a.session, a.agentId, a.source, a.now);
-      if (!row) return { status: "inactive", accepted: 0 };
-      if (row.lease_until > 0 && row.lease_until < a.now) return { status: "inactive", accepted: 0 };
-      const gap = typeof a.gap === "string" ? a.gap : a.gap === true ? "cursor" : null;
-      statements.insertBatch.run(a.agentId, a.batch, a.session, a.now, a.records.length, a.dropped, gap);
-      if (gap) {
-        statements.insertGap.run(row.system, a.agentId, a.source, a.session, a.now, a.now, gap);
-      }
-      for (const r of a.records) {
-        statements.insertRecord.run(
-          row.system,
-          a.agentId,
-          a.source,
-          a.session,
-          a.now,
-          r.time,
-          r.stream,
-          r.severity,
-          r.message,
-          r.truncated ? 1 : 0,
-          r.bytes,
-          r.meta ? JSON.stringify(r.meta) : null,
-        );
-      }
-      return { status: "accepted", accepted: a.records.length };
-    });
+    if (statements.retired.get(a.agentId)) return { status: "inactive", accepted: 0 };
+    // One synchronous worker owns the database. No operation can overtake
+    // these checks before the batch/records are committed below.
+    if (statements.batch.get(a.agentId, a.batch)) return { status: "duplicate", accepted: 0 };
+    const row = statements.sessionById.get(a.session, a.agentId, a.source, a.now);
+    if (!row || (row.lease_until > 0 && row.lease_until < a.now)) return { status: "inactive", accepted: 0 };
+    try {
+      admit(a);
+      const result = transaction(() => {
+        const gap = typeof a.gap === "string" ? a.gap : a.gap === true ? "cursor" : null;
+        let bytes = 0;
+        const fixedBytes = RECORD_OVERHEAD + Buffer.byteLength(row.system) + row.source.length;
+        for (const r of a.records) {
+          r.metaJson = r.meta ? JSON.stringify(r.meta) : null;
+          bytes += fixedBytes + r.bytes + (r.metaJson ? Buffer.byteLength(r.metaJson) : 0);
+        }
+        const fits = makeRoom(a, row, a.now - a.maxAgeMs, bytes);
+        const accepted = fits ? a.records.length : 0;
+        const storageDropped = a.records.length - accepted;
+        statements.insertBatch.run(a.agentId, a.batch, a.session, a.now, accepted, a.dropped, gap, storageDropped);
+        if (gap) {
+          statements.insertGap.run(row.system, a.agentId, a.source, a.session, a.now, a.now, gap);
+        }
+        if (!fits) return { status: "accepted", accepted, storageDropped };
+        for (const r of a.records) {
+          statements.insertRecord.run(
+            row.system,
+            a.agentId,
+            a.source,
+            a.session,
+            a.now,
+            r.time,
+            r.stream,
+            r.severity,
+            r.message,
+            r.truncated ? 1 : 0,
+            r.bytes,
+            r.metaJson,
+            row.mode,
+          );
+        }
+        return { status: "accepted", accepted, storageDropped };
+      });
+      pressureDrops.delete(`${a.agentId}:${a.batch}`);
+      return result;
+    } catch (error) {
+      if (!error?.pressure && !physicallyFull(error)) throw error;
+      notePressure(a, row);
+      return { status: "pressure", accepted: 0, pressure: error.pressure ?? "database-budget" };
+    }
   },
 
   /**
@@ -408,6 +708,9 @@ const ops = {
    * continue rather than claiming there are no more matches.
    */
   query(a) {
+    const cursorGeneration = (a.source ? statements.sourcePurge.get(a.system, a.source) : statements.systemPurge.get(a.system))?.cursor ?? 0;
+    const cursorValue = a.before ?? a.after;
+    if (cursorValue != null && (a.cursorGeneration ?? cursorValue) < cursorGeneration) return null;
     const floor = Math.max(a.from ?? 0, a.now - a.maxAgeMs);
     const where = ["system = ?", "received_at >= ?"];
     const params = [a.system, floor];
@@ -474,7 +777,8 @@ const ops = {
       older: order === "DESC" ? cursor : null,
       newer: order === "ASC" ? cursor : null,
       partial,
-      newest: statements.newest.get(a.system).seq ?? 0,
+      newest: Math.max(statements.newest.get(a.system).seq ?? 0, cursorGeneration),
+      cursorGeneration,
     };
   },
 
@@ -490,47 +794,100 @@ const ops = {
 
   retained(a) {
     const floor = a.now - a.maxAgeMs;
-    const drops = new Map(
-      statements.droppedOfSystem.all(a.system, floor).map((d) => [d.source, { dropped: Number(d.dropped), lastBatchAt: d.last_batch_at ?? null }]),
-    );
-    const gapsBySource = new Map();
-    for (const g of statements.gapsOfSystem.all(a.system, floor)) {
-      const list = gapsBySource.get(g.source) ?? [];
-      list.push({ session: g.session, from: g.from_at, to: g.to_at, reason: g.reason });
-      gapsBySource.set(g.source, list);
+    const sources = new Map(statements.retained.all(a.system, floor).map((row) => [row.source, row]));
+    const drops = pressureBySource(a.system, floor);
+    function source(id, name = null) {
+      if (!sources.has(id)) sources.set(id, { source: id, name, entries: 0, bytes: 0, oldest: null, newest: null });
+      return sources.get(id);
     }
-    return statements.retained.all(a.system, floor).map((row) => ({
-      source: row.source,
-      name: row.name,
-      entries: row.entries,
-      oldest: row.oldest,
-      newest: row.newest,
-      dropped: drops.get(row.source)?.dropped ?? 0,
-      lastBatchAt: drops.get(row.source)?.lastBatchAt ?? row.newest,
-      gaps: gapsBySource.get(row.source) ?? [],
-    }));
+    for (const d of statements.droppedOfSystem.all(a.system, floor)) {
+      Object.assign(source(d.source, d.name), { dropped: d.dropped, storageDropped: d.storage_dropped, lastBatchAt: d.last_batch_at });
+    }
+    for (const [id, count] of drops) source(id).pressureDropped = count;
+    for (const g of statements.gapsOfSystem.all(a.system, floor)) {
+      (source(g.source).gaps ??= []).push({ session: g.session, from: g.from_at, to: g.to_at, reason: g.reason });
+    }
+    return {
+      sources: [...sources.values()].map((row) => ({
+        dropped: 0, storageDropped: 0, pressureDropped: 0, lastBatchAt: row.newest, gaps: [], ...row,
+      })),
+      storage: diskUsage(),
+      erasures: statements.systemPurges.all(a.system),
+    };
   },
 
   /** Deletes up to `limit` rows older than the age cap per table; call again while `more`. */
   cleanup(a) {
     const cutoff = a.now - a.maxAgeMs;
-    return transaction(() => {
-      const records = Number(statements.expireRecords.run(cutoff, a.limit).changes);
+    const storage = diskUsage();
+    // Preserve some working room for metrics even when another writer has
+    // filled the volume. Do not create WAL to reclaim space we cannot return.
+    if (storage.freeBytes < WRITE_HEADROOM) return { records: 0, more: false };
+    const result = transaction(() => {
+      const expired = Number(statements.expireRecords.run(cutoff, a.limit).changes);
+      let room = a.limit - expired;
+      for (const { scope } of statements.overAgents.all(AGENT_BYTES, AGENT_BYTES / 4, a.limit)) {
+        if (!room) break;
+        room -= pruneBudget(scope, AGENT_BYTES, "always", 0, room).records;
+      }
+      room -= pruneBudget("", FLEET_BYTES, "always", 0, room).records;
+      if (storage.pressure === "database-budget" && usageOf("").debug_bytes > 0) room -= evict("", "debug", Infinity, room).records;
       const batches = Number(statements.expireBatches.run(cutoff, a.limit).changes);
-      const sessions = Number(statements.expireSessions.run(cutoff, cutoff).changes);
-      statements.expireGaps.run(cutoff);
-      return { records, batches, sessions, more: records === a.limit || batches === a.limit };
+      const sessions = Number(statements.expireSessions.run(cutoff, cutoff, a.limit).changes);
+      const gaps = Number(statements.expireGaps.run(cutoff, a.limit).changes);
+      const purges = Number(statements.expirePurges.run(cutoff, a.limit).changes);
+      const retired = Number(statements.expireRetired.run(cutoff, a.limit).changes);
+      return { records: a.limit - room, more: !room || [batches, sessions, gaps, purges, retired].includes(a.limit) };
+    });
+    if (storage.pressure) checkpoint(diskUsage());
+    return result;
+  },
+
+  purgeSource(a) {
+    if (!statements.knownSource.get(a.system, a.source) &&
+        !attentionEvidence.some((table) => hasTable.get(table) &&
+          db.prepare(`SELECT 1 FROM ${table} WHERE system = ? AND source = ? LIMIT 1`).get(a.system, a.source))) {
+      return { records: 0, continuing: false };
+    }
+    const result = transaction(() => {
+      const sessions = statements.activeOfSource.all(a.system, a.source, a.now);
+      const records = Number(statements.purgeRecords.run(a.system, a.source).changes);
+      statements.purgeBatches.run(a.system, a.source);
+      statements.purgeGaps.run(a.system, a.source);
+      statements.purgeSessions.run(a.system, a.source, a.now);
+      for (const table of attentionEvidence) deleteOptional(table, a.system, a.source);
+      const cursor = statements.nextPurgeCursor.get()?.seq ?? (statements.firstPurgeCursor.run(), 1);
+      statements.savePurge.run(a.system, a.source, cursor, a.now);
+      // New transport ID fences old envelopes/checkpoints; retain the same
+      // logical run, host grant and absolute Debug deadline.
+      for (const row of sessions) statements.rotateSession.run(randomUUID(), a.now, row.id);
+      return { records, continuing: sessions.length !== 0 };
+    });
+    clearPressure(a.system, a.source);
+    return result;
+  },
+
+  removeAgent(a) {
+    return transaction(() => {
+      statements.retire.run(a.agentId, a.now);
+      statements.retireSessions.run(a.now, a.agentId);
+      if (hasTable.get("log_access_requests")) db.prepare("DELETE FROM log_access_requests WHERE agent_id = ?").run(a.agentId);
+      return null;
     });
   },
 
   deleteSystem(a) {
-    return transaction(() => {
+    const result = transaction(() => {
       const records = Number(statements.deleteRecords.run(a.system).changes);
       statements.deleteBatches.run(a.system);
       statements.deleteSessions.run(a.system);
       statements.deleteGaps.run(a.system);
+      statements.deletePurges.run(a.system);
+      for (const table of [...attentionEvidence, ...systemPolicies]) deleteOptional(table, a.system);
       return { records };
     });
+    clearPressure(a.system);
+    return result;
   },
 
   close() {
@@ -543,6 +900,10 @@ parentPort.on("message", ({ id, op, args }) => {
   try {
     parentPort.postMessage({ id, result: ops[op](args) });
   } catch (error) {
-    parentPort.postMessage({ id, error: error instanceof Error ? error.message : String(error) });
+    parentPort.postMessage({
+      id,
+      error: error instanceof Error ? error.message : String(error),
+      pressure: error?.pressure ?? (physicallyFull(error) ? "database-budget" : undefined),
+    });
   }
 });

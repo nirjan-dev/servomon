@@ -109,6 +109,10 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
     }
     if (!response.ok) {
       await response.body?.cancel();
+      if (response.status === 401) {
+        sessions = [];
+        capture.reconcile(sessions, policy, true);
+      }
       recordFailure("http", { status: response.status });
       return;
     }
@@ -126,7 +130,7 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
           return { ...s, leaseUntil: nowAfterSync + Math.min(MAX_LEASE_MS, rawLeaseMs) };
         })
       : [];
-    capture.reconcile(sessions, await readPolicy(options.dir).catch(() => ({ version: 1 as const, revision: -1, sources: {} })));
+    capture.reconcile(sessions, await readPolicy(options.dir).catch(() => ({ version: 1 as const, revision: -1, sources: {} })), true);
     if (failures) log.info("log source sync recovered", { failures });
     failures = 0;
   }
@@ -159,6 +163,8 @@ function isSession(value: unknown): value is CaptureSession {
   const s = value as Partial<CaptureSession> | null;
   return typeof s?.source === "string" && typeof s.session === "string" && typeof s.grant === "string" &&
     typeof s.startedAt === "number" && (typeof s.until === "number" || s.until === null) &&
+    (s.runId === undefined || typeof s.runId === "string") &&
+    (s.runStartedAt === undefined || typeof s.runStartedAt === "number") &&
     (s.mode === undefined || s.mode === "debug" || s.mode === "always") &&
     (s.leaseUntil === undefined || typeof s.leaseUntil === "number");
 }
