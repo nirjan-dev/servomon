@@ -1,5 +1,5 @@
 import { log } from "../../shared/lib/log.ts";
-import { type CaptureSession, startLogCapture } from "./logCapture.ts";
+import { type CaptureSession, MAX_LEASE_MS, startLogCapture } from "./logCapture.ts";
 import { inventoryPayload, type Policy, readPolicy, scanDocker, writeSyncState } from "./logSources.ts";
 
 export type LogInventorySyncOptions = {
@@ -118,7 +118,14 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
       await writeSyncState(options.dir, { syncedAt: ack.syncedAt, revision: payload.revision });
     }
     // Servers without capture send no sessions: nothing to capture.
-    sessions = Array.isArray(ack.sessions) ? ack.sessions.filter(isSession) : [];
+    const nowAfterSync = Date.now();
+    const serverNow = typeof ack.syncedAt === "number" ? ack.syncedAt : nowAfterSync;
+    sessions = Array.isArray(ack.sessions)
+      ? ack.sessions.filter(isSession).map((s) => {
+          const rawLeaseMs = typeof s.leaseUntil === "number" ? Math.max(0, s.leaseUntil - serverNow) : MAX_LEASE_MS;
+          return { ...s, leaseUntil: nowAfterSync + Math.min(MAX_LEASE_MS, rawLeaseMs) };
+        })
+      : [];
     capture.reconcile(sessions, await readPolicy(options.dir).catch(() => ({ version: 1 as const, revision: -1, sources: {} })));
     if (failures) log.info("log source sync recovered", { failures });
     failures = 0;
@@ -151,5 +158,7 @@ export function startLogInventorySync(options: LogInventorySyncOptions): LogInve
 function isSession(value: unknown): value is CaptureSession {
   const s = value as Partial<CaptureSession> | null;
   return typeof s?.source === "string" && typeof s.session === "string" && typeof s.grant === "string" &&
-    typeof s.startedAt === "number" && typeof s.until === "number";
+    typeof s.startedAt === "number" && (typeof s.until === "number" || s.until === null) &&
+    (s.mode === undefined || s.mode === "debug" || s.mode === "always") &&
+    (s.leaseUntil === undefined || typeof s.leaseUntil === "number");
 }

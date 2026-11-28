@@ -318,9 +318,17 @@ export type SyncBody = {
   captures: { session: string; state: string; reason?: string }[];
 };
 export type SyncRequest = { authorization: string | null; body: SyncBody };
-export type CaptureSession = { source: string; session: string; grant: string; startedAt: number; until: number };
+export type CaptureSession = {
+  source: string;
+  session: string;
+  grant: string;
+  mode?: "debug" | "always";
+  startedAt: number;
+  until: number | null;
+  leaseUntil?: number;
+};
 export type BatchRecord = { time: number | null; stream: string; severity: string; message: string; truncated: boolean };
-export type BatchBody = { batch: string; session: string; source: string; dropped: number; records: BatchRecord[] };
+export type BatchBody = { batch: string; session: string; source: string; dropped: number; gap?: string | boolean; records: BatchRecord[] };
 
 export type DaemonOptions = {
   /** The first N inventory syncs fail with 503, like a server restart. */
@@ -360,8 +368,14 @@ export function startDaemon(host: Host, options: DaemonOptions = {}): Daemon {
         failuresLeft--;
         return new Response(null, { status: 503 });
       }
+      let sessions: CaptureSession[];
+      try {
+        sessions = options.sessions?.(body) ?? [];
+      } catch {
+        return new Response(null, { status: 503 });
+      }
       syncs.push({ authorization: req.headers.get("authorization"), body });
-      return Response.json({ syncedAt: Date.now(), revision: body.revision, sessions: options.sessions?.(body) ?? [] });
+      return Response.json({ syncedAt: Date.now(), revision: body.revision, sessions });
     }
     if (path === "/api/logs/batch" && req.method === "POST") {
       const body: BatchBody = await req.json();

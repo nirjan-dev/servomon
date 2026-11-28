@@ -8,9 +8,10 @@ import { Worker } from "node:worker_threads";
 export const LOG_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const MAX_PENDING = 256;
 
-export type CaptureMode = "debug";
+export type CaptureMode = "debug" | "always";
 /** What the agent last reported for a session; `pending` until it reports. */
 export type AppliedState = "pending" | "reading" | "waiting" | "failed";
+export type SessionEndReason = "stopped" | "expired" | "revoked" | "replaced" | "missing";
 
 export type CaptureSession = {
   session: string;
@@ -21,9 +22,21 @@ export type CaptureSession = {
   grant: string;
   mode: CaptureMode;
   startedAt: number;
-  until: number;
+  until: number | null;
+  leaseUntil: number;
+  endedAt: number | null;
+  endReason: SessionEndReason | null;
+  stopConfirmed: boolean;
+  replacedBy: string | null;
   applied: AppliedState;
   reason: string | null;
+};
+
+export type CoverageGap = {
+  session: string;
+  from: number;
+  to: number;
+  reason: "lease" | "cursor" | "reset" | string;
 };
 
 export type LogStream = "stdout" | "stderr" | "tty";
@@ -64,7 +77,16 @@ export type QueryArgs = {
 
 export type QueryPage = { entries: LogEntry[]; older: number | null; newer: number | null; partial: boolean; newest: number };
 
-export type RetainedSource = { source: string; name: string | null; entries: number; oldest: number; newest: number };
+export type RetainedSource = {
+  source: string;
+  name: string | null;
+  entries: number;
+  oldest: number;
+  newest: number;
+  dropped: number;
+  lastBatchAt: number | null;
+  gaps: CoverageGap[];
+};
 
 /** The log store is overloaded; callers answer 503 rather than queue without bound. */
 export class LogStoreBusy extends Error {}
@@ -113,22 +135,39 @@ async function request<T>(op: string, args: Record<string, unknown> = {}): Promi
   const { promise, resolve, reject } = Promise.withResolvers<T>();
   pending.set(id, { resolve: resolve as (value: unknown) => void, reject });
   const target = await ensureWorker();
-  target.postMessage({ id, op, args: { ...args, now: Date.now() } });
+  target.postMessage({ id, op, args: { now: Date.now(), ...args } });
   return promise;
 }
 
 export const logStore = {
-  startSession: (args: Omit<CaptureSession, "session" | "applied" | "reason" | "startedAt" | "until"> & { id: string; durationMs: number }) =>
-    request<{ conflict: boolean; session: CaptureSession }>("startSession", args),
-  endSession: (args: { agentId: string; source: string; reason: string }) => request<{ ended: boolean }>("endSession", args),
+  startSession: (
+    args: Pick<CaptureSession, "agentId" | "system" | "source" | "name" | "grant" | "mode"> & { id: string; durationMs: number | null },
+  ) => request<{ conflict: boolean; session: CaptureSession }>("startSession", args),
+  endSession: (args: { agentId: string; source: string; reason: SessionEndReason }) => request<{ ended: boolean }>("endSession", args),
   syncSessions: (args: {
     agentId: string;
+    sources?: { id: string; name: string; state: string; access?: string; replacedBy?: string }[];
     grants: [source: string, grant: string][];
     captures?: { session: string; state: Exclude<AppliedState, "pending">; reason?: string }[];
   }) => request<CaptureSession[]>("syncSessions", args),
   activeSessions: (agentIds: string[]) => request<CaptureSession[]>("activeSessions", { agentIds }),
-  ingest: (args: { agentId: string; batch: string; session: string; source: string; dropped: number; records: IngestRecord[] }) =>
-    request<{ status: "accepted" | "duplicate" | "inactive"; accepted: number }>("ingest", args),
+  catalogOverlay: (agents: { agentId: string; system: string }[]) =>
+    request<{
+      active: CaptureSession[];
+      latest: CaptureSession[];
+      gaps: (CoverageGap & { system: string; source: string })[];
+      stats: { system: string; source: string; dropped: number; lastBatchAt: number | null }[];
+      retained: { system: string; source: string; name: string | null; entries: number; oldest: number; newest: number }[];
+    }>("catalogOverlay", { agents, maxAgeMs: LOG_MAX_AGE_MS }),
+  ingest: (args: {
+    agentId: string;
+    batch: string;
+    session: string;
+    source: string;
+    dropped: number;
+    gap?: boolean | string;
+    records: IngestRecord[];
+  }) => request<{ status: "accepted" | "duplicate" | "inactive"; accepted: number }>("ingest", args),
   query: (args: QueryArgs & { scanLimit: number; maxBytes: number }) =>
     request<QueryPage>("query", { ...args, maxAgeMs: LOG_MAX_AGE_MS }),
   context: (args: { system: string; around: number; count: number }) =>

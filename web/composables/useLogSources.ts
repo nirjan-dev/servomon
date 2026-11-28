@@ -15,12 +15,31 @@ export type LogSourceState =
 /** A requested capture; `applied` is what the host last reported doing about it. */
 export type LogCapture = {
   session: string;
-  mode: "debug";
+  mode: "debug" | "always";
   startedAt: number;
-  until: number;
+  until: number | null;
   applied: "pending" | "reading" | "waiting" | "failed";
   reason: "unsupported" | "missing" | "denied" | "error" | null;
 };
+
+export type LogLastCapture = {
+  session: string;
+  mode: "debug" | "always";
+  startedAt: number;
+  until: number | null;
+  endedAt: number | null;
+  endReason: "stopped" | "expired" | "revoked" | "replaced" | "missing" | null;
+  replacedBy: string | null;
+};
+
+export type LogCoverageGap = {
+  session: string;
+  from: number;
+  to: number;
+  reason: "lease" | "cursor" | "reset" | string;
+};
+
+export type CaptureSelection = number | "always" | null;
 
 export type LogSource = {
   /** `docker:<engineId>/<fullContainerId>`; names are display-only. */
@@ -31,9 +50,21 @@ export type LogSource = {
   access: LogSourceAccess;
   /** Debug durations (minutes) the host grant allows; empty when capture is not permitted. */
   debugMinutes: number[];
+  /** True only when the host grant permits continuous Always capture (`--allow-capture`). */
+  allowAlways: boolean;
   capture: LogCapture | null;
+  /** Dashboard stop took effect on the server and is waiting for the host's next sync confirmation. */
+  stopPending: boolean;
+  lastCapture: LogLastCapture | null;
+  replacedBy: string | null;
+  replaces: string | null;
+  dropped: number;
+  lastBatchAt: number | null;
+  retainedEntries: number;
+  oldestRetainedAt: number | null;
+  newestRetainedAt: number | null;
+  gaps: LogCoverageGap[];
 };
-
 export type SourceCoverage = {
   docker: { status: "ok" } | { status: "unavailable"; reason: "denied" | "missing" | "error" };
 };
@@ -80,22 +111,33 @@ export function useLogSources() {
     }
   }
 
-  /** Starts a Debug session for `minutes`, or stops capture with `null`. */
-  async function setCapture(system: string, source: LogSource, minutes: number | null) {
+  /** Starts Always (`"always"`), a Debug session for `minutes`, or stops capture with `null`. */
+  async function setCapture(system: string, source: LogSource, selection: CaptureSelection) {
+    const body =
+      selection === null
+        ? { system, source: source.id, mode: "off" as const }
+        : selection === "always"
+          ? { system, source: source.id, mode: "always" as const }
+          : { system, source: source.id, mode: "debug" as const, minutes: selection };
     try {
-      await $fetch("/api/logs/capture", {
-        method: "POST",
-        body: minutes === null ? { system, source: source.id, mode: "off" } : { system, source: source.id, mode: "debug", minutes },
-      });
+      await $fetch("/api/logs/capture", { method: "POST", body });
       toast.add({
-        title: minutes === null ? `Stopped capturing ${source.name}` : `Debug capture of ${source.name} requested`,
-        description: minutes === null ? "New uploads are refused from now on. Captured entries are kept." : "The host starts collecting at its next check-in.",
+        title:
+          selection === null
+            ? `Stop requested for ${source.name}`
+            : selection === "always"
+              ? `Always capture of ${source.name} requested`
+              : `Debug capture of ${source.name} requested`,
+        description:
+          selection === null
+            ? "New uploads are refused from now on. Stop pending on host until its next check-in."
+            : "The host starts collecting at its next check-in.",
         color: "success",
       });
     } catch (error) {
       console.log({ error });
       toast.add({
-        title: minutes === null ? "Couldn't stop capture" : "Couldn't start capture",
+        title: selection === null ? "Couldn't stop capture" : "Couldn't start capture",
         description: error instanceof Error && "statusMessage" in error ? String(error.statusMessage) : undefined,
         color: "error",
       });

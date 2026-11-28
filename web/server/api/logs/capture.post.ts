@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { authenticate } from "../../utils/auth";
-import { currentSource, DEBUG_MINUTES, DOCKER_SOURCE_ID } from "../../utils/logSources";
+import { ALLOW_ALWAYS, currentSource, DEBUG_MINUTES, DOCKER_SOURCE_ID } from "../../utils/logSources";
 import { logStore } from "../../utils/logStore";
 
 // Operator-only (middleware, CSRF-checked): sets a source's capture mode.
@@ -12,6 +12,7 @@ const SYSTEM = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const target = { system: z.string().max(128).regex(SYSTEM), source: z.string().regex(DOCKER_SOURCE_ID) };
 const bodySchema = z.discriminatedUnion("mode", [
   z.object({ ...target, mode: z.literal("debug"), minutes: z.union([z.literal(15), z.literal(60), z.literal(240)]) }).strict(),
+  z.object({ ...target, mode: z.literal("always") }).strict(),
   z.object({ ...target, mode: z.literal("off") }).strict(),
 ]);
 
@@ -36,6 +37,27 @@ export default defineEventHandler(async (event) => {
     const { ended } = await logStore.endSession({ agentId: source.agentId, source: id, reason: "stopped" });
     if (ended) await audit({ event: "log-capture-stopped", actor, system, source: id });
     return { capture: null };
+  }
+
+  if (parsed.data.mode === "always") {
+    if (!source.grant || !ALLOW_ALWAYS[source.access]) {
+      await audit({ event: "log-capture-rejected", reason: "host-grant", actor, system, source: id, mode: "always" });
+      throw createError({ statusCode: 403, statusMessage: "The host grant does not allow Always capture" });
+    }
+    const started = await logStore.startSession({
+      id: randomUUID(),
+      agentId: source.agentId,
+      system,
+      source: id,
+      name: source.name,
+      grant: source.grant,
+      mode: "always",
+      durationMs: null,
+    });
+    if (started.conflict) throw createError({ statusCode: 409, statusMessage: "This source is already being captured" });
+    await audit({ event: "log-capture-started", actor, system, source: id, mode: "always" });
+    const { session, mode, startedAt, until, applied, reason } = started.session;
+    return { capture: { session, mode, startedAt, until, applied, reason } };
   }
 
   const { minutes } = parsed.data;
