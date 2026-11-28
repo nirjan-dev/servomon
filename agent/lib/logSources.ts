@@ -11,7 +11,7 @@
 // scan never writes the policy, so scanning cannot publish or unhide anything.
 
 import { EngineError, type EngineFailure, engineGetJson } from "./dockerEngine.ts";
-import { approvalInScope, type HostApproval, type ReviewScope } from "./logReviewScope.ts";
+import { approvalInScope, type DirectGrantScope, type HostApproval, pendingGrantMatches, type ReviewScope, sameLogScope } from "./logReviewScope.ts";
 import { activeProtectedGrant, restrictedProfile, revokeProtectedGrant } from "./protectedLogs.ts";
 
 export type SourceKind = "docker" | "journal";
@@ -59,6 +59,8 @@ export type PolicyEntry = {
    * one, so a re-shared source starts Off.
    */
   grant?: string;
+  /** The destination and enrollment of a direct grant; absent on legacy, unscoped policy. */
+  grantScope?: DirectGrantScope;
   /** A reviewed grant overlays list-only exposure and never changes that base level. */
   approval?: HostApproval;
   protected?: true;
@@ -293,6 +295,28 @@ export function exposureOf(policy: Policy, id: string): Exposure {
   return policy.sources[id]?.exposure ?? "hidden";
 }
 
+export function directGrantInScope(entry: PolicyEntry, scope?: ReviewScope | null): string | undefined {
+  return !entry.protected && MAX_SESSION_MS[entry.exposure] && sameLogScope(entry.grantScope, scope) ? entry.grant : undefined;
+}
+
+/** Pin an explicitly pending grant before it can be published or used. Never claim legacy grants. */
+export async function bindDirectGrants(dir: string, policy: Policy, scope: ReviewScope | null): Promise<Policy> {
+  if (!scope) return policy;
+  const pending = (entry: PolicyEntry) => !entry.protected && MAX_SESSION_MS[entry.exposure] &&
+    entry.grant && pendingGrantMatches(entry.grantScope, scope);
+  if (!Object.values(policy.sources).some(pending)) return policy;
+  return await withPolicyLock(dir, async (current) => {
+    let changed = false;
+    for (const entry of Object.values(current.sources)) {
+      if (!pending(entry)) continue;
+      entry.grantScope = scope;
+      changed = true;
+    }
+    if (changed) await writePolicy(dir, current);
+    return current;
+  });
+}
+
 /** One source's exposure moving from `from` to `to`, as previewed to the host owner. */
 export type ExposureChange = {
   id: string;
@@ -323,24 +347,33 @@ export function changeFor(candidate: Candidate | PolicyEntry & { id: string }, f
 
 const LOCK_FILE = "log-sources.lock";
 
-async function updatePolicy(dir: string, baseRevision: number, update: (policy: Policy) => Promise<void>): Promise<Policy> {
+async function withPolicyLock<T>(dir: string, act: (policy: Policy) => Promise<T>): Promise<T> {
   const lock = await Deno.open(`${dir}/${LOCK_FILE}`, { create: true, write: true, mode: 0o600 });
   try {
     await lock.lock(true);
-    const policy = await readPolicy(dir);
+    return await act(await readPolicy(dir));
+  } finally {
+    lock.close();
+  }
+}
+
+async function writePolicy(dir: string, policy: Policy): Promise<void> {
+  policy.revision++;
+  const path = `${dir}/${POLICY_FILE}`;
+  const tmp = `${path}.tmp-${Deno.pid}`;
+  await Deno.writeTextFile(tmp, JSON.stringify(policy, null, 2) + "\n", { mode: 0o600 });
+  await Deno.rename(tmp, path);
+}
+
+function updatePolicy(dir: string, baseRevision: number, update: (policy: Policy) => void | Promise<void>): Promise<Policy> {
+  return withPolicyLock(dir, async (policy) => {
     if (policy.revision !== baseRevision) {
       throw new PolicyConflict(`the local policy changed since this preview (revision ${baseRevision} -> ${policy.revision})`);
     }
     await update(policy);
-    policy.revision++;
-    const path = `${dir}/${POLICY_FILE}`;
-    const tmp = `${path}.tmp-${Deno.pid}`;
-    await Deno.writeTextFile(tmp, JSON.stringify(policy, null, 2) + "\n", { mode: 0o600 });
-    await Deno.rename(tmp, path);
+    await writePolicy(dir, policy);
     return policy;
-  } finally {
-    lock.close();
-  }
+  });
 }
 
 /** Installs a reviewed grant only after the exact list-only policy is rechecked under its lock. */
@@ -358,6 +391,13 @@ export function installLogApproval(
   });
 }
 
+/** Avoid withdrawing a grant that another review committed while this one was pending. */
+export function discardUnusedLogGrant(dir: string, id: string, handle: string, discard: () => Promise<void>): Promise<void> {
+  return withPolicyLock(dir, async (policy) => {
+    if (policy.sources[id]?.approval?.handle !== handle) await discard();
+  });
+}
+
 /**
  * Applies previewed changes all-or-nothing. Rejects with PolicyConflict when
  * the policy moved past `baseRevision`, or when a source being newly exposed
@@ -370,9 +410,12 @@ export async function applyChanges(
   baseRevision: number,
   changes: ExposureChange[],
   rescan: () => Promise<Scan>,
+  scope: DirectGrantScope,
 ): Promise<Policy> {
   return updatePolicy(dir, baseRevision, async (policy) => {
-    const widening = changes.filter((change) => EXPOSURE_RANK[change.to] > EXPOSURE_RANK[change.from]);
+    const widening = changes.filter((change) =>
+      EXPOSURE_RANK[change.to] > EXPOSURE_RANK[change.from] || (change.to === change.from && MAX_SESSION_MS[change.to])
+    );
     const current = new Map<string, Candidate>();
     if (widening.length) {
       const scan = await rescan();
@@ -407,7 +450,7 @@ export async function applyChanges(
         name: current.get(change.id)?.name ?? change.name,
         ...((current.get(change.id)?.protected ?? change.protected) ? { protected: true as const } : {}),
         exposure: change.to,
-        ...(MAX_SESSION_MS[change.to] ? { grant: crypto.randomUUID() } : {}),
+        ...(MAX_SESSION_MS[change.to] ? { grant: crypto.randomUUID(), grantScope: scope } : {}),
         updatedAt: now,
       };
     }
@@ -437,13 +480,18 @@ export async function writeSyncState(dir: string, state: SyncState): Promise<voi
 }
 
 /** The agent's applied state for one capture session, reported on every sync. */
-export type CaptureReport = {
-  session: string;
-  /** `waiting`: the container is not running (or the stream ended) and will be reopened. */
-  state: "reading" | "waiting" | "failed";
-  /** Why a reader failed: `unsupported` logging driver, `missing` container, socket `denied`, other `error`. */
-  reason?: "unsupported" | "missing" | "denied" | "error";
-};
+export type CaptureReport = { session: string } & (
+  | {
+    /** `waiting`: the source is not running (or the stream ended) and will be reopened. */
+    state: "reading" | "waiting" | "failed";
+    reason?: "unsupported" | "missing" | "denied" | "error";
+    drops?: CaptureDrops;
+  }
+  | { state: "stopped"; reason?: never; drops: CaptureDrops }
+);
+
+/** Cumulative queue overflow count for this session and agent process. */
+type CaptureDrops = { epoch: string; count: number };
 
 /**
  * Body of `POST /api/logs/sync`: the sources this host lists and whether each
@@ -483,13 +531,14 @@ export function inventoryPayload(policy: Policy, scan: Scan, captures: CaptureRe
       : undefined;
     const grant = entry.protected ? activeProtectedGrant(id, entry) : undefined;
     const approval = entry.exposure === "list" && (!entry.protected || grant) ? approvalInScope(entry.approval, scope) : undefined;
+    const directGrant = directGrantInScope(entry, scope);
     sources.push({
       id,
       kind: entry.kind,
       name: grant?.source.name ?? found?.name ?? entry.name,
       state: grant?.source.state ?? found?.state ?? (kindCoverage.status === "ok" ? "missing" : "unknown"),
-      access: entry.exposure,
-      ...(entry.grant ? { grant: entry.grant } : {}),
+      access: directGrant ? entry.exposure : "list",
+      ...(directGrant ? { grant: directGrant } : {}),
       ...(approval ? { approval: approval.request } : {}),
       ...(replacedBy ? { replacedBy } : {}),
     });

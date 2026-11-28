@@ -81,6 +81,7 @@ export function useLogEntries() {
   let newest = 0;
   let cursorGeneration = 0;
   let generation = 0;
+  let olderWindow = false;
   let timer: ReturnType<typeof setInterval> | undefined;
 
   async function fetchPage(body: Record<string, unknown>): Promise<Page> {
@@ -92,6 +93,7 @@ export function useLogEntries() {
     filters = next;
     const current = ++generation;
     loading.value = true;
+    olderWindow = false;
     entries.value = [];
     older.value = null;
     partial.value = false;
@@ -116,14 +118,23 @@ export function useLogEntries() {
   }
 
   async function loadOlder() {
-    if (!filters || older.value === null) return;
-    const current = generation;
+    if (!filters || older.value === null || loading.value) return;
+    // Keep tail polling from moving the older-page cursor while reading back.
+    if (following.value) setFollowing(false);
+    const current = ++generation;
     loading.value = true;
     try {
       const page = await fetchPage({ ...filters, before: older.value, cursorGeneration });
       if (current !== generation) return;
-      entries.value = [...entries.value, ...page.entries].slice(0, MAX_ROWS);
-      older.value = entries.value.length >= MAX_ROWS ? entries.value.at(-1)!.seq : page.older;
+      const merged = [...entries.value, ...page.entries];
+      if (merged.length > MAX_ROWS) {
+        olderWindow = true;
+        if (following.value) setFollowing(false);
+        entries.value = merged.slice(-MAX_ROWS);
+      } else {
+        entries.value = merged;
+      }
+      older.value = page.older;
       partial.value = page.partial;
     } catch (error) {
       if (current !== generation) return;
@@ -166,7 +177,8 @@ export function useLogEntries() {
     following.value = on;
     clearInterval(timer);
     if (on) {
-      void poll();
+      if (olderWindow && filters) void load(filters);
+      else void poll();
       timer = setInterval(() => void poll(), FOLLOW_MS);
     }
   }

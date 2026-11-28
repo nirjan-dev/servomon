@@ -259,7 +259,10 @@ test("purge rotates an approved one-session run without consuming a new grant or
   const upload = (session, message, batch = randomUUID()) =>
     post("/api/logs/batch", auth, { session, source, batch, dropped: 0, records: [record(message)] });
   assert.equal((await sync()).status, 200);
-  const created = await post("/api/logs/access-requests", BASIC, { system, source, agentId: agent.agentId, destination: base });
+  const catalog = await call(base, "/api/logs/sources", { auth: BASIC });
+  assert.equal(catalog.status, 200);
+  const [{ requestEnrollment: enrollment }] = catalog.body.systems.find((item) => item.system === system).sources;
+  const created = await post("/api/logs/access-requests", BASIC, { system, source, enrollment, destination: base });
   assert.equal(created.status, 201);
   const { code } = created.body;
   const details = await post("/api/logs/access-review", auth, { code });

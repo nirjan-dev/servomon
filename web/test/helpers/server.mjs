@@ -111,9 +111,8 @@ export async function startServer({ env = {}, dataDir: reuse } = {}) {
   };
 }
 
-/** Enrolls `system` through request → operator approval → token collection. Returns { agentId, system, token }. */
-export async function enrollAgent(base, system) {
-  const id = `test-${system}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+/** Enrolls `system` through request → approval → token collection. Pass an id to reuse an existing local identity. */
+export async function enrollAgent(base, system, id = `test-${system}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`) {
   const collectorSecret = `test-collector-secret-${id}`;
   const request = await fetch(`${base}/api/enroll/request`, {
     method: "POST",

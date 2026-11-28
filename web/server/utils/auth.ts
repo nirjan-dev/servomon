@@ -1,14 +1,13 @@
 import { timingSafeEqual } from "node:crypto";
 import type { H3Event } from "h3";
-import { findAgentByToken } from "./agentStore";
-import type { H3Event } from "h3";
+import { findAgentByToken, logEnrollmentOf, type AgentEnrollment } from "./agentStore";
 
 // S1: credential verification for the two principals.
 // - Operator: HTTP Basic user from NUXT_BASIC_AUTH_USERS (dashboard user).
 // - Agent: Bearer token issued at enrollment (one token per enrolled system).
 
 export type OperatorPrincipal = { kind: "operator"; username: string };
-export type AgentPrincipal = { kind: "agent"; agentId: string; system: string };
+export type AgentPrincipal = { kind: "agent" } & AgentEnrollment;
 export type Principal = OperatorPrincipal | AgentPrincipal;
 
 function safeEqual(a: string, b: string): boolean {
@@ -71,7 +70,7 @@ export async function authenticateAgent(token: string | null): Promise<AgentPrin
   if (!token) return null;
   const agent = await findAgentByToken(token);
   if (!agent) return null;
-  return { kind: "agent", agentId: agent.agentId, system: agent.system };
+  return { kind: "agent", agentId: agent.agentId, system: agent.system, enrollment: logEnrollmentOf(agent) };
 }
 
 export async function authenticateEither(event: H3Event): Promise<Principal | null> {

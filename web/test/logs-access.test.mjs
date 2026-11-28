@@ -48,7 +48,7 @@ test("one-session approval is bound, consumed once, and audited without its code
   const host = bearer(enrollment.token);
   const other = bearer((await enrollAgent(base, "other")).token);
   assert.equal((await sync(base, host)).status, 200);
-  const target = { system: "host", source: first, destination: base, agentId: enrollment.agentId };
+  const target = { system: "host", source: first, destination: base, enrollment: (await catalog(base, first)).requestEnrollment };
   assert.equal((await post(base, requests, host, target)).status, 401);
   assert.equal((await post(base, requests, BASIC, target, { origin: "https://elsewhere.test" })).status, 403);
   assert.equal((await post(base, requests, BASIC, { ...target, destination: "https://elsewhere.test" })).status, 409);
@@ -97,7 +97,7 @@ test("denial does not grant access and reusable approval starts Off and can be w
   const enrollment = await enrollAgent(base, "host");
   const host = bearer(enrollment.token);
   await sync(base, host);
-  const target = { system: "host", source: first, destination: base, agentId: enrollment.agentId };
+  const target = { system: "host", source: first, destination: base, enrollment: (await catalog(base, first)).requestEnrollment };
   async function decide(decision) {
     const { status, body: { code } } = await post(base, requests, BASIC, target);
     assert.equal(status, 201);
@@ -150,7 +150,7 @@ test("pending requests expire and are bounded per enrollment", async (t) => {
     });
   }
   assert.equal((await inventory(host)).status, 200);
-  const target = { system: "host", destination: base, agentId: enrollment.agentId };
+  const target = { system: "host", destination: base, enrollment: (await catalog(base, first)).requestEnrollment };
   const create = (id) => post(base, requests, BASIC, { ...target, source: id });
   const created = await Promise.all(ids.slice(0, 5).map(create));
   assert.ok(created.every(({ status }) => status === 201));

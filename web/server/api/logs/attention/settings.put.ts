@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { findAgentBySystem } from "../../../utils/agentStore";
+import { findAgentBySystem, logEnrollmentOf } from "../../../utils/agentStore";
 import { authenticate } from "../../../utils/auth";
 import { currentSource, DOCKER_SOURCE_ID, reviewedCaptureGrant } from "../../../utils/logSources";
 import { logStore } from "../../../utils/logStore";
@@ -20,11 +20,11 @@ export default defineEventHandler(async (event) => {
     if (!source) throw createError({ statusCode: 404, statusMessage: "Source not listed by this system" });
     const grant = source.grant ?? await reviewedCaptureGrant(source);
     if (!grant) throw createError({ statusCode: 403, statusMessage: "Host does not allow capture for this source" });
-    saved = await logStore.setAttentionFormat({ ...settings, agentId: source.agentId, grant });
+    saved = await logStore.setAttentionFormat({ ...settings, enrollment: source.enrollment, grant });
   } else {
     const agent = await findAgentBySystem(settings.system);
     if (!agent) throw createError({ statusCode: 404, statusMessage: "System not enrolled" });
-    saved = await logStore.setAttentionNotifications(settings.system, agent.agentId, settings.notifications);
+    saved = await logStore.setAttentionNotifications(settings.system, logEnrollmentOf(agent), settings.notifications);
   }
   if (!saved) throw createError({ statusCode: 404, statusMessage: "System not enrolled" });
   const timestamp = Date.now();

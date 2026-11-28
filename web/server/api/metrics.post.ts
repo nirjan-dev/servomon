@@ -41,7 +41,7 @@ export default defineEventHandler(async (event) => {
     throw error;
   }
 
-  if (agent) await touchAgent(agent.agentId);
+  if (agent) await touchAgent(agent);
 
   return {
     statusCode: 201,

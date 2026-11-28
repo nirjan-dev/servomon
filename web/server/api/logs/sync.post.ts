@@ -1,5 +1,5 @@
 import type { AgentPrincipal } from "../../utils/auth";
-import { auditLogAccess } from "../../utils/logAccess";
+import { auditLogAccess, readBoundedJson } from "../../utils/logAccess";
 import { inventorySyncSchema, MAX_SYNC_BYTES, saveInventory } from "../../utils/logSources";
 import { logStore } from "../../utils/logStore";
 
@@ -14,17 +14,7 @@ export default defineEventHandler(async (event) => {
   const agent = event.context.agent as AgentPrincipal | undefined;
   if (!agent) throw createError({ statusCode: 401, statusMessage: "Authentication required" });
 
-  const declared = Number(getHeader(event, "content-length") ?? 0);
-  if (declared > MAX_SYNC_BYTES) throw createError({ statusCode: 413, statusMessage: "Inventory too large" });
-  const raw = (await readRawBody(event, "utf8")) ?? "";
-  if (Buffer.byteLength(raw) > MAX_SYNC_BYTES) throw createError({ statusCode: 413, statusMessage: "Inventory too large" });
-  let body: unknown;
-  try {
-    body = JSON.parse(raw);
-  } catch {
-    throw createError({ statusCode: 400, statusMessage: "Invalid inventory" });
-  }
-  const parsed = inventorySyncSchema.safeParse(body);
+  const parsed = inventorySyncSchema.safeParse(await readBoundedJson(event, MAX_SYNC_BYTES, "Inventory too large"));
   if (!parsed.success) throw createError({ statusCode: 400, statusMessage: "Invalid inventory" });
 
   await logStore.admission();
@@ -32,7 +22,7 @@ export default defineEventHandler(async (event) => {
   if (syncedAt === null) throw createError({ statusCode: 401, statusMessage: "Authentication required" });
   const { sessions, revoked, retired } = await logStore.syncSessions({
     now: syncedAt,
-    agentId: agent.agentId,
+    enrollment: agent.enrollment,
     sources: parsed.data.sources,
     reviewDestination: parsed.data.reviewDestination,
     grants: parsed.data.sources.flatMap((s) => (s.grant ? [[s.id, s.grant] as [string, string]] : [])),
@@ -45,6 +35,7 @@ export default defineEventHandler(async (event) => {
     syncedAt,
     revision: parsed.data.revision,
     attentionPositions: true,
+    captureDrops: true,
     sessions: sessions.map((s) => ({
       source: s.source,
       session: s.session,

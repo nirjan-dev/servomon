@@ -77,7 +77,7 @@ export function protectedSnapshots(): Candidate[] {
   return sources;
 }
 
-function grantFile(kind: SourceKind, handle: string): ProtectedGrant | undefined {
+function grantFile(kind: SourceKind, handle: string, includeExpired = false): ProtectedGrant | undefined {
   if (!UUID.test(handle)) return;
   try {
     if (!trustedInfo(`${ROOT}/${kind}`).isDirectory) return;
@@ -87,7 +87,7 @@ function grantFile(kind: SourceKind, handle: string): ProtectedGrant | undefined
       (kind === "docker" ? DOCKER_ID : JOURNAL_ID).test(grant.source.id) &&
       UUID.test(grant.request) && FINGERPRINT.test(grant.enrollment) && Number.isFinite(grant.created) &&
       (grant.decision === "reusable" ||
-        grant.decision === "session" && Number.isFinite(grant.deadline) && grant.deadline! > Date.now())
+        grant.decision === "session" && Number.isFinite(grant.deadline) && (includeExpired || grant.deadline! > Date.now()))
     ) return grant;
   } catch {
     // Unavailable, malformed and revoked grants all fail closed.
@@ -100,11 +100,12 @@ export function findProtectedGrant(
   request: string,
   enrollment: string,
   decision: string,
+  options?: { includeExpired: boolean },
 ): ProtectedGrant | undefined {
   try {
     for (const entry of Deno.readDirSync(`${ROOT}/${kind}`)) {
       if (!entry.isFile || !entry.name.endsWith(".json")) continue;
-      const grant = grantFile(kind, entry.name.slice(0, -5));
+      const grant = grantFile(kind, entry.name.slice(0, -5), options?.includeExpired);
       if (
         grant?.source.id === source && grant.request === request && grant.enrollment === enrollment &&
         grant.decision === decision

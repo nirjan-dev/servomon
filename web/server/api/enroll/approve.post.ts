@@ -1,32 +1,19 @@
 import { z } from "zod";
 import { deleteEnrollRequest, getEnrollRequest, setEnrollRequest } from "../../utils/ticketStore";
-import { createAgentRecord, getAgent, isSystemTaken, saveAgent } from "../../utils/agentStore";
+import { createAgentRecord, getAgent, isSystemTaken, saveAgent, withAgentRegistryLock } from "../../utils/agentStore";
 
 // S1: operator-only. Approves a pending request: issues the agent token and
 // persists the enrolled agent. Denial is a separate route.
 //
-// The name/id check and registry write run under a module-local promise
-// chain, so concurrent approvals cannot issue the same system name twice or
-// overwrite a registry entry for a reused agent id.
+// Serialize the name/id check and registry write with other approvals and revocations.
 const approveSchema = z.object({ code: z.string().min(1).max(32) });
-
-let approvalChain: Promise<void> = Promise.resolve();
-
-function withApprovalLock<T>(work: () => Promise<T>): Promise<T> {
-  const run = approvalChain.then(work);
-  approvalChain = run.then(
-    () => {},
-    () => {},
-  );
-  return run;
-}
 
 export default defineEventHandler(async (event) => {
   const body = await readValidatedBody(event, approveSchema.safeParse);
   if (body.error) {
     throw createError({ statusCode: 400, message: "Invalid approval request", data: body.error.issues });
   }
-  return withApprovalLock(async () => {
+  return withAgentRegistryLock(async () => {
     const record = getEnrollRequest(body.data.code);
     if (!record || record.status !== "pending" || record.expiresAt < Date.now()) {
       deleteEnrollRequest(body.data.code);

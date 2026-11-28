@@ -14,7 +14,7 @@ export default defineEventHandler(async (event) => {
   }
   const agent = await authenticateAgent(bearerToken(getHeader(event, "authorization")));
   if (agent) {
-    await touchAgent(agent.agentId);
+    await touchAgent(agent);
     const ticket = mintWsTicket({ role: "agent", agentId: agent.agentId, system: agent.system });
     return { ticket: ticket.ticket, role: "agent" as const, system: agent.system };
   }

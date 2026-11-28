@@ -1,8 +1,9 @@
 import { z } from "zod";
 import { ATTENTION_REASON } from "../../../shared/logAttention";
-import { getAgent } from "../../utils/agentStore";
+import { isCurrentEnrollment } from "../../utils/agentStore";
 import { sendAlert } from "../../utils/alerts";
 import type { AgentPrincipal } from "../../utils/auth";
+import { readBoundedJson } from "../../utils/logAccess";
 import { SOURCE_ID } from "../../utils/logSources";
 import { LogStoragePressure, LogStoreBusy, logStore } from "../../utils/logStore";
 import { getSystemConfig } from "../../utils/metricsStore";
@@ -67,20 +68,10 @@ export default defineEventHandler(async (event) => {
   const agent = event.context.agent as AgentPrincipal | undefined;
   if (!agent) throw createError({ statusCode: 401, statusMessage: "Authentication required" });
 
-  const declared = Number(getHeader(event, "content-length") ?? 0);
-  if (declared > MAX_BATCH_BYTES) throw createError({ statusCode: 413, statusMessage: "Batch too large" });
-  const raw = (await readRawBody(event, "utf8")) ?? "";
-  if (Buffer.byteLength(raw) > MAX_BATCH_BYTES) throw createError({ statusCode: 413, statusMessage: "Batch too large" });
-  let body: unknown;
-  try {
-    body = JSON.parse(raw);
-  } catch {
-    throw createError({ statusCode: 400, statusMessage: "Invalid batch" });
-  }
-  const parsed = batchSchema.safeParse(body);
+  const parsed = batchSchema.safeParse(await readBoundedJson(event, MAX_BATCH_BYTES, "Batch too large"));
   if (!parsed.success) throw createError({ statusCode: 400, statusMessage: "Invalid batch" });
   // A request authenticated just before its agent was removed must not write.
-  if (!(await getAgent(agent.agentId))) throw createError({ statusCode: 401, statusMessage: "Authentication required" });
+  if (!(await isCurrentEnrollment(agent))) throw createError({ statusCode: 401, statusMessage: "Authentication required" });
 
   const records = parsed.data.records.map((r) => {
     const message = r.message.replace(ESCAPES, "");
@@ -91,7 +82,7 @@ export default defineEventHandler(async (event) => {
     const gap = parsed.data.gap === true ? "cursor" : parsed.data.gap || null;
     // Failure reading notification preferences must not interrupt collection.
     const allowSystemAlerts = await getSystemConfig(agent.system).then((config) => config?.enableAlerts !== false, () => false);
-    result = await logStore.ingest({ ...parsed.data, gap, agentId: agent.agentId, allowSystemAlerts, records });
+    result = await logStore.ingest({ ...parsed.data, gap, enrollment: agent.enrollment, allowSystemAlerts, records });
   } catch (error) {
     if (error instanceof LogStoreBusy) throw createError({ statusCode: 503, statusMessage: "Log store busy" });
     throw error;
