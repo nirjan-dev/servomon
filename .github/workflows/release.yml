@@ -34,20 +34,28 @@ jobs:
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
-      - name: Compile Linux agents and checksum release assets
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache: false
+      - name: Compile Linux agents and host helpers, checksum release assets
         working-directory: agent
         run: |
           mkdir -p dist
           deno compile --target x86_64-unknown-linux-gnu --output dist/servomon-agent-linux-x86_64 --allow-all --unstable-unsafe-proto main.ts
           deno compile --target aarch64-unknown-linux-gnu --output dist/servomon-agent-linux-aarch64 --allow-all --unstable-unsafe-proto main.ts
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/servomon-log-host-linux-x86_64 ./loghost/*.go
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist/servomon-log-host-linux-aarch64 ./loghost/*.go
           cp install.sh dist/install.sh
           cd dist
-          sha256sum servomon-agent-linux-x86_64 servomon-agent-linux-aarch64 install.sh > SHA256SUMS
+          sha256sum servomon-agent-linux-* servomon-log-host-linux-* install.sh > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             agent/dist/servomon-agent-linux-x86_64
             agent/dist/servomon-agent-linux-aarch64
+            agent/dist/servomon-log-host-linux-x86_64
+            agent/dist/servomon-log-host-linux-aarch64
             agent/dist/install.sh
             agent/dist/SHA256SUMS
           generate_release_notes: true

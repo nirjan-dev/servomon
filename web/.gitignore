@@ -10,7 +10,8 @@ dist
 node_modules
 
 # Logs
-logs
+# Root-level log output only: pages/logs and server/api/logs are source.
+/logs
 *.log
 
 # Misc

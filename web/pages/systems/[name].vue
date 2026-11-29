@@ -7,6 +7,7 @@ import { CommandExecutorWebsocketClient } from "~/shared/lib/CommandExecutorWebs
 import { useFleet } from "~/composables/useFleet";
 import { useFreshness, useNow } from "~/composables/useFreshness";
 import { useMetricsStream } from "~/composables/useMetricsStream";
+import { containerIdOf, useLogSources } from "~/composables/useLogSources";
 import { osName, PAGE_CONTENT } from "~/utils/layout";
 import {
   displayRate,
@@ -33,6 +34,19 @@ const router = useRouter();
 const systemName = String(route.params.name ?? "");
 const { entries, setAlerts } = useFleet();
 const entry = computed(() => entries.value.find((e) => e.name === systemName));
+
+// Logs entry points: the system, and each container the host lists, by its
+// full ID (the metrics carry a 12-character ID; names are never matched).
+const { systems: logSystems } = useLogSources();
+const containerLogLinks = computed<Record<string, string>>(() => {
+  const listed = logSystems.value.find((s) => s.system === systemName)?.sources ?? [];
+  return Object.fromEntries(
+    listed.map((s) => [
+      containerIdOf(s.id).slice(0, 12),
+      `/logs/browse?system=${encodeURIComponent(systemName)}&source=${encodeURIComponent(s.id)}`,
+    ]),
+  );
+});
 
 const { metrics, synced, connect: connectMetrics } = useMetricsStream(systemName);
 const latest = computed(() => metrics.value.at(-1));
@@ -211,6 +225,15 @@ onBeforeUnmount(() => {
           </span>
         </template>
         <template #right>
+          <UButton
+            :to="{ path: '/logs/browse', query: { system: systemName } }"
+            label="Logs"
+            icon="i-lucide-scroll-text"
+            color="neutral"
+            variant="outline"
+            size="sm"
+            :aria-label="`View logs of ${systemName}`"
+          />
           <UTabs
             v-if="latest"
             :items="periodItems"
@@ -402,6 +425,7 @@ onBeforeUnmount(() => {
               v-if="containers.length"
               v-model:selection="containerSelection"
               :containers="containers"
+              :log-links="containerLogLinks"
               @command="runDockerCommand"
             />
             <ProcessTable

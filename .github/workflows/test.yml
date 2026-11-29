@@ -24,6 +24,8 @@ jobs:
         working-directory: web
       - run: pnpm test
         working-directory: web
+      - name: Build release image from web context
+        run: docker build ./web
   agent:
     name: Agent type-check + socket regression
     runs-on: ubuntu-latest
@@ -36,3 +38,4 @@ jobs:
         working-directory: agent
       - run: deno task test
         working-directory: agent
+      - run: sh agent/test/install-doc.sh

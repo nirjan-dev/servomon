@@ -5,6 +5,9 @@ import { startMetricsPusher } from "./lib/metricsPusher.ts";
 import { configureLogging, log } from "../shared/lib/log.ts";
 import { containerCpuPercent, containerMemory } from "./lib/containerStats.ts";
 import { parseSelfCommand, runSelfCommand } from "./lib/selfManage.ts";
+import { agentDir, parseLogsCommand, runLogsCommand } from "./lib/logsCli.ts";
+import { startLogInventorySync } from "./lib/logInventorySync.ts";
+import { restrictedProfile } from "./lib/protectedLogs.ts";
 import "@std/dotenv/load";
 import type {
   Metrics,
@@ -22,6 +25,9 @@ import denoJSON from "./deno.json" with { type: "json" };
 const version = denoJSON.version;
 
 const PUSH_TIMEOUT_MS = 10_000;
+// Also how soon a Debug session started in the dashboard reaches the agent.
+const LOG_SYNC_INTERVAL_MS = 15_000;
+const LOG_POLICY_CHECK_MS = 2_000;
 const TICKET_TIMEOUT_MS = 10_000;
 
 if (Deno.args.length === 1 && Deno.args[0] === "--version") {
@@ -41,11 +47,27 @@ if (selfCommand) {
     Deno.exit(1);
   }
 }
-const enrollOnly = Deno.args.length === 1 && Deno.args[0] === "enroll";
-if (Deno.args.length && !enrollOnly) {
-  console.error("Usage: servomon-agent [enroll | upgrade [--version vX.Y.Z | --check] | uninstall | --version]");
+// Log-source management runs before daemon startup; only review needs enrollment.
+const logsCommand = parseLogsCommand(Deno.args);
+if (logsCommand instanceof Error) {
+  console.error(logsCommand.message);
   Deno.exit(1);
 }
+if (logsCommand) {
+  try {
+    Deno.exit(await runLogsCommand(logsCommand));
+  } catch (error) {
+    console.error(`servomon: ${error instanceof Error ? error.message : error}`);
+    Deno.exit(1);
+  }
+}
+const enrollOnly = Deno.args.length === 1 && Deno.args[0] === "enroll";
+if (Deno.args.length && !enrollOnly) {
+  console.error("Usage: servomon-agent [enroll | logs <scan|manage|share|remove|review|status> | upgrade [--version vX.Y.Z | --check] | uninstall | --version]");
+  Deno.exit(1);
+}
+const restricted = restrictedProfile();
+if (restricted && Deno.uid() !== restricted.uid) throw new Error("Run restricted Servomon as its dedicated service user");
 const LOG_LEVEL = Deno.env.get("LOG_LEVEL");
 if (!configureLogging(LOG_LEVEL)) {
   log.warn("invalid LOG_LEVEL; using info", { value: LOG_LEVEL, allowed: ["error", "warn", "info", "debug"] });
@@ -74,10 +96,12 @@ if (!AGENT_TOKEN) {
 }
 if (enrollOnly) Deno.exit(0);
 
-const dockerSocket = await resolveDockerSocket();
+const dockerSocket = restricted ? "/run/servomon-logs-no-direct-docker.sock" : await resolveDockerSocket();
 Deno.env.set("DOCKER_SOCKET", dockerSocket);
-const dockerAccess = await probeDockerSocket(dockerSocket);
-if (dockerAccess === "denied") {
+const dockerAccess = restricted ? "restricted" : await probeDockerSocket(dockerSocket);
+if (restricted) {
+  log.info("restricted profile: direct Docker metrics and actions are unavailable");
+} else if (dockerAccess === "denied") {
   log.warn("docker socket not accessible; containers will not be reported", {
     socket: dockerSocket,
     user: Deno.env.get("USER") ?? Deno.uid(),
@@ -231,6 +255,7 @@ async function getDiskStats(): Promise<DiskInfo[]> {
 }
 
 async function getContainersInfo(): Promise<ContainerInfo[]> {
+  if (restricted) return [];
   const rawContainerStats = await dockerContainerStats("*");
   const dockerContainersInfo = await dockerContainers();
   const containerStats: ContainerInfo[] = rawContainerStats
@@ -347,6 +372,17 @@ if (SEND_REQUESTS) {
     timeoutMs: PUSH_TIMEOUT_MS,
     collect: getMetrics,
   });
+  // Log source catalog and capture: their own routes and clients, so they can never delay metrics.
+  startLogInventorySync({
+    url: `${SERVER_URL}/api/logs/sync`,
+    batchUrl: `${SERVER_URL}/api/logs/batch`,
+    token: AGENT_TOKEN,
+    dir: agentDir(),
+    dockerSocket,
+    intervalMs: LOG_SYNC_INTERVAL_MS,
+    policyCheckMs: LOG_POLICY_CHECK_MS,
+    timeoutMs: PUSH_TIMEOUT_MS,
+  });
 }
 
 // start a local web server with a handler
@@ -360,30 +396,32 @@ async function handler(_req: Request): Promise<Response> {
   });
 }
 
-const ws = new CommandResponderWebsocketClient({
-  url: `${SERVER_URL}/api/ws`,
-  // S1: mint a fresh single-use ticket per connection attempt.
-  resolveUrl: async () => {
-    const ticketRes = await fetch(`${SERVER_URL}/api/ws-ticket`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${AGENT_TOKEN}` },
-      signal: AbortSignal.timeout(TICKET_TIMEOUT_MS),
-    });
-    if (!ticketRes.ok) {
-      await ticketRes.body?.cancel();
-      throw new Error(`WS ticket mint failed with HTTP ${ticketRes.status}`);
-    }
-    const { ticket } = (await ticketRes.json()) as { ticket: string };
-    const wsUrl = new URL(`${SERVER_URL}/api/ws`);
-    wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
-    wsUrl.searchParams.set("type", "server");
-    wsUrl.searchParams.set("name", NAME);
-    wsUrl.searchParams.set("ticket", ticket);
-    return wsUrl.toString();
-  },
-});
+if (!restricted) {
+  const ws = new CommandResponderWebsocketClient({
+    url: `${SERVER_URL}/api/ws`,
+    // S1: mint a fresh single-use ticket per connection attempt.
+    resolveUrl: async () => {
+      const ticketRes = await fetch(`${SERVER_URL}/api/ws-ticket`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${AGENT_TOKEN}` },
+        signal: AbortSignal.timeout(TICKET_TIMEOUT_MS),
+      });
+      if (!ticketRes.ok) {
+        await ticketRes.body?.cancel();
+        throw new Error(`WS ticket mint failed with HTTP ${ticketRes.status}`);
+      }
+      const { ticket } = (await ticketRes.json()) as { ticket: string };
+      const wsUrl = new URL(`${SERVER_URL}/api/ws`);
+      wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
+      wsUrl.searchParams.set("type", "server");
+      wsUrl.searchParams.set("name", NAME);
+      wsUrl.searchParams.set("ticket", ticket);
+      return wsUrl.toString();
+    },
+  });
 
-await ws.connect();
+  await ws.connect();
+}
 
 Deno.serve({
   hostname: "127.0.0.1",
