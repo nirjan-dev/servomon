@@ -17,8 +17,10 @@ const directory = dirname(workerData.path);
 mkdirSync(directory, { recursive: true });
 const db = new DatabaseSync(workerData.path);
 const MiB = 1024 * 1024;
-const AGENT_BYTES = 16 * MiB;
-const FLEET_BYTES = 64 * MiB;
+// Only the storage integration fixture opts into scaled logical quotas.
+// Physical pressure limits and the production defaults are unchanged.
+const AGENT_BYTES = process.env.SERVOMON_TEST_SMALL_LOG_QUOTAS === "1" ? 512 * 1024 : 16 * MiB;
+const FLEET_BYTES = 4 * AGENT_BYTES;
 const DATABASE_BYTES = 96 * MiB;
 const OPERATING_BYTES = 128 * MiB;
 const FREE_RESERVE = 128 * MiB;

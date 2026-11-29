@@ -82,7 +82,12 @@ test("Debug rotates inside its own allowances without evicting Always evidence",
 });
 
 test("an Always-filled enrollment sheds new Debug and the fleet Debug share is also bounded", { timeout: 120_000 }, async (t) => {
-  const server = await startServer();
+  // Cross the same quota ratios through real authenticated uploads without
+  // writing tens of MiB or performing thousands of token checks in CI.
+  const server = await startServer({ env: { SERVOMON_TEST_SMALL_LOG_QUOTAS: "1" } });
+  const fleetLimit = 2 * MiB;
+  const debugLimit = fleetLimit / 4;
+  const slack = 32 * 1024;
   t.after(() => server.stop());
   const { base } = server;
   const busy = await host(base, "storage-fully-committed", [source("a", "always"), source("b", "debug", "timed")]);
@@ -91,7 +96,7 @@ test("an Always-filled enrollment sheds new Debug and the fleet Debug share is a
   assert.equal((await call(base, "/api/logs/attention/settings", {
     method: "PUT", auth: BASIC, json: { system: busy.system, source: debug.source, format: "logfmt" },
   })).status, 200);
-  await flood(busy, always, 300);
+  await flood(busy, always, 10);
   const retainedBefore = (await query(base, busy.system, { source: always.source })).body.entries;
   const batch = randomUUID();
   const debugRecords = Array.from({ length: 7 }, () => record(`level=critical filler=${"x".repeat(8000)}`));
@@ -110,21 +115,21 @@ test("an Always-filled enrollment sheds new Debug and the fleet Debug share is a
     const agent = await host(base, `storage-fleet-${i}`, [source("c", `proxy-${i}`, "timed"), source("d", `service-${i}`)]);
     systems.push(agent.system);
     fleetAgents.push(agent);
-    await flood(agent, await agent.capture(id("c"), "debug"), 78);
+    await flood(agent, await agent.capture(id("c"), "debug"), 3);
   }
   const reports = await Promise.all(systems.map((system) => retained(base, system)));
   const fleetDebug = reports.reduce((bytes, report) => bytes + report.sources.reduce((total, row) => total + row.bytes, 0), 0);
-  assert.ok(fleetDebug > 15 * MiB && fleetDebug <= 16 * MiB);
+  assert.ok(fleetDebug > debugLimit - slack && fleetDebug <= debugLimit);
   assert.deepEqual((await query(base, busy.system, { source: always.source })).body.entries, retainedBefore);
 
-  // Add three separately enrolled Always writers. Fleet now has almost
-  // 64 MiB of Always alone, so fleet pressure must reclaim Debug first.
-  for (const agent of fleetAgents.slice(0, 3)) await flood(agent, await agent.capture(id("d"), "always"), 300);
+  // Four Always writers nearly fill the fleet on their own, so the last
+  // three must reclaim Debug instead of earlier Always evidence.
+  for (const agent of fleetAgents.slice(0, 3)) await flood(agent, await agent.capture(id("d"), "always"), 10);
   const final = await Promise.all([busy.system, ...systems].map((system) => retained(base, system)));
   const rows = final.flatMap((report) => report.sources);
   const fleetBytes = rows.reduce((bytes, row) => bytes + row.bytes, 0);
-  assert.ok(fleetBytes > 63 * MiB && fleetBytes <= 64 * MiB);
-  assert.ok(rows.filter((row) => row.source === id("c")).reduce((bytes, row) => bytes + row.bytes, 0) < MiB);
+  assert.ok(fleetBytes > fleetLimit - slack && fleetBytes <= fleetLimit);
+  assert.ok(rows.filter((row) => row.source === id("c")).reduce((bytes, row) => bytes + row.bytes, 0) < slack);
   assert.deepEqual((await query(base, busy.system, { source: always.source })).body.entries, retainedBefore);
 });
 
