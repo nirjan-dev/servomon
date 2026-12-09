@@ -50,7 +50,7 @@ Important consequences:
 | `fingerprint` | SHA-256 of the UTF-8 public-key JSON string | Pending request and enrolled record | A comparison label; the server never receives the public key or verifies that this hash belongs to it |
 | Pairing `code` | Server-generated 6 random bytes encoded as 12 uppercase hex characters: 48 bits | Server memory, expires 15 minutes after the initial request | Identifies the request for approval and status polls; alone, it no longer collects the token |
 | Collector secret | Agent-generated 32 random bytes, hex encoded: 256 bits | Agent identity file; SHA-256 hash on the pending request | Proves the collector is the device that made the request; never displayed or logged |
-| `AGENT_TOKEN` | Server-generated 32 random bytes, base64url encoded: 43 characters, 256 bits | Plaintext in agent `.env`; salted scrypt hash on server; no automatic expiry | The actual reusable bearer credential |
+| `AGENT_TOKEN` | Server-generated 32 random bytes, base64url encoded: 43 characters, 256 bits | Plaintext in agent `.env`; SHA-256 digest on server; no automatic expiry | The actual reusable bearer credential |
 | `AGENT_ID` | Agent id written into `.env` after collection | Agent `.env` | Informational; runtime authentication uses the token, not this setting |
 | WebSocket ticket | Minted later using the token | Memory; normally 60 seconds and single-use | Admission to one WebSocket connection, explained separately in [WebSocket authentication](websocket-auth.md) |
 
@@ -102,13 +102,13 @@ If the same agent id already has a live pending request, matching `system` and `
 
 **Operator review.** The dashboard fetches pending requests and enrolled agents when it loads, then every 15 seconds on every page (`useFleet.ts`), so the **Agents** link in the sidebar shows a badge while requests are waiting. Only an authenticated operator can list, approve, or deny pending requests. Approval and other unsafe operator calls require a same-origin request (browser `Origin` must match the host) or, without `Origin`, a JSON body — so a forged cross-site form post is rejected with 403. Compare the code shown by the terminal you started, not just a familiar hostname. A displayed fingerprint is not independently verified by the server.
 
-**Approval.** The server looks up the pending code, checks its status and expiry, and under an approval lock checks that neither its system name nor its agent id is enrolled before persisting. It generates a fresh token, hashes it using scrypt with a random 16-byte salt and 32-byte output, and persists a record:
+**Approval.** The server looks up the pending code, checks its status and expiry, and under an approval lock checks that neither its system name nor its agent id is enrolled before persisting. It generates a fresh token, digests it with SHA-256, and persists a record:
 
 ```text
-agentId, system, tokenHash, fingerprint, createdAt, lastSeenAt
+agentId, system, tokenDigest, fingerprint, createdAt, lastSeenAt
 ```
 
-The `tokenHash` is stored as `saltHex:derivedHex`. `lastSeenAt` starts as `null`. Although `createAgentRecord()` generates an id, the approval handler overwrites it with the id submitted by the agent; that client-supplied id is the registry key actually used. Concurrent approvals of the same code serialize: exactly one wins, the other gets 410.
+The `tokenDigest` is stored as hex. The token carries 256 random bits, so a fast digest resists guessing as well as a slow KDF would, and checking it does not block the event loop. Records enrolled before `tokenDigest` existed carry a salted scrypt `tokenHash` (`saltHex:derivedHex`) instead; the first request that proves such a token replaces it with `tokenDigest`. `lastSeenAt` starts as `null`. Although `createAgentRecord()` generates an id, the approval handler overwrites it with the id submitted by the agent; that client-supplied id is the registry key actually used. Concurrent approvals of the same code serialize: exactly one wins, the other gets 410.
 
 The plaintext token is kept on the approved in-memory enrollment record until collected. The approval response to the dashboard contains only the agent id and system name, not the token.
 
@@ -203,7 +203,7 @@ This resembles approving a headless CLI from a browser: the agent needs only out
 | Dashboard approval rather than one shared fleet token | Per-agent identity and individual revocation, without editing server environment variables | Operator must verify which pending request is theirs; public submissions are untrusted |
 | Agent polls rather than receiving a callback | Works behind NAT and firewalls with outbound HTTP only | Polling delay and load; shared-IP limits can affect multiple agents |
 | Pending state in memory | No database needed for a single-instance deployment | Restart loses pending state and uncollected credentials; multiple machines would need shared state |
-| Persistent, hashed per-agent bearer token | Simple HTTP authentication and registry storage without recoverable token copies on disk | Token is plaintext on the agent, has no automatic expiry, and can be copied; registry token checks scan agents and use synchronous scrypt |
+| Persistent, hashed per-agent bearer token | Simple HTTP authentication and registry storage without recoverable token copies on disk | Token is plaintext on the agent, has no automatic expiry, and can be copied; registry token checks read every agent record |
 | One-use, secret-bound collection | Later replay cannot obtain the plaintext again; only the requesting device can collect | Delivery failures require manual recovery |
 | Keypair and visual fingerprint | Stable local comparison label | Currently adds cryptographic-looking machinery without proof of key ownership; not an authentication factor |
 

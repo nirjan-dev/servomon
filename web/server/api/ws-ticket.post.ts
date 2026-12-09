@@ -1,4 +1,4 @@
-import { authenticate, authenticateAgent, bearerToken } from "../utils/auth";
+import { authenticate, type AgentPrincipal } from "../utils/auth";
 import { mintWsTicket, sweepWsTickets } from "../utils/ticketStore";
 import { touchAgent } from "../utils/agentStore";
 
@@ -12,7 +12,7 @@ export default defineEventHandler(async (event) => {
     const ticket = mintWsTicket({ role: "operator", operator: operator.username });
     return { ticket: ticket.ticket, role: "operator" as const };
   }
-  const agent = await authenticateAgent(bearerToken(getHeader(event, "authorization")));
+  const agent = event.context.agent as AgentPrincipal | undefined;
   if (agent) {
     await touchAgent(agent);
     const ticket = mintWsTicket({ role: "agent", agentId: agent.agentId, system: agent.system });

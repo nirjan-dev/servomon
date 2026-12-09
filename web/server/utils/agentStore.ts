@@ -1,20 +1,23 @@
-import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 
 // S1: enrolled agents live in the `agents` storage mount (./data/agents),
-// keyed by agentId. Tokens are stored as scrypt hashes; the plaintext token
+// keyed by agentId. Tokens are stored as SHA-256 digests; the plaintext token
 // is shown to the agent exactly once at enrollment/approval time.
 
 export type AgentRecord = {
   agentId: string;
   system: string;
-  tokenHash: string; // "saltHex:derivedHex"
+  /** SHA-256 of the bearer token, hex. Tokens are 256 random bits, so a fast digest is enough. */
+  tokenDigest?: string;
+  /** Legacy salted scrypt hash ("saltHex:derivedHex"); replaced by tokenDigest on first use. */
+  tokenHash?: string;
   logEnrollment?: string;
   fingerprint: string;
   createdAt: number;
   lastSeenAt: number | null;
 };
 
-export type PublicAgent = Omit<AgentRecord, "tokenHash">;
+export type PublicAgent = Omit<AgentRecord, "tokenHash" | "tokenDigest">;
 
 export type AgentEnrollment = { agentId: string; system: string; enrollment: string };
 
@@ -43,10 +46,9 @@ export function newAgentToken(): string {
   return randomBytes(32).toString("base64url");
 }
 
-function hashToken(token: string): string {
-  const salt = randomBytes(16);
-  const derived = scryptSync(token, salt, 32);
-  return `${salt.toString("hex")}:${derived.toString("hex")}`;
+// Enrollment stores and authentication compares this digest; keep them in lockstep.
+function digestToken(token: string): Buffer {
+  return createHash("sha256").update(token).digest();
 }
 
 function verifyTokenHash(token: string, stored: string): boolean {
@@ -81,7 +83,7 @@ export async function listAgents(): Promise<PublicAgent[]> {
   for (const key of keys) {
     const record = await storage().getItem(key);
     if (!record) continue;
-    const { tokenHash: _tokenHash, ...pub } = record;
+    const { tokenHash: _tokenHash, tokenDigest: _tokenDigest, ...pub } = record;
     agents.push(pub);
   }
   return agents.sort((a, b) => a.createdAt - b.createdAt);
@@ -108,15 +110,42 @@ export async function touchAgent(agent: AgentEnrollment): Promise<void> {
   });
 }
 
+// Every agent request (metrics, log sync, a log batch per second while
+// capturing) authenticates here, so it must stay cheap: one digest, then a
+// constant-time compare per record. Only records enrolled before tokenDigest
+// need scrypt, which blocks the event loop; the first request that proves
+// such a token upgrades its record, so unknown tokens stop paying for it.
 export async function findAgentByToken(token: string): Promise<AgentRecord | null> {
-  const keys = await storage().getKeys();
-  for (const key of keys) {
+  const digest = digestToken(token);
+  const legacy: [string, AgentRecord][] = [];
+  for (const key of await storage().getKeys()) {
     const record = await storage().getItem(key);
-    if (record && verifyTokenHash(token, record.tokenHash)) {
-      return record;
+    if (!record) continue;
+    if (record.tokenDigest) {
+      if (timingSafeEqual(Buffer.from(record.tokenDigest, "hex"), digest)) return record;
+    } else if (record.tokenHash) {
+      legacy.push([key, record]);
     }
   }
+  for (const [key, record] of legacy) {
+    if (verifyTokenHash(token, record.tokenHash!)) return upgradeTokenHash(key, record.tokenHash!, digest.toString("hex"));
+  }
   return null;
+}
+
+// Under the registry lock, so an upgrade cannot resurrect a removed agent or
+// overwrite a re-enrollment that happened since the scrypt check.
+function upgradeTokenHash(key: string, tokenHash: string, tokenDigest: string): Promise<AgentRecord | null> {
+  return withAgentRegistryLock(async () => {
+    const current = await storage().getItem(key);
+    // A concurrent request with the same token may have upgraded it first.
+    if (current?.tokenDigest === tokenDigest) return current;
+    if (current?.tokenHash !== tokenHash) return null;
+    const { tokenHash: _tokenHash, ...rest } = current;
+    const upgraded = { ...rest, tokenDigest };
+    await storage().setItem(key, upgraded);
+    return upgraded;
+  });
 }
 
 export async function isSystemTaken(system: string): Promise<boolean> {
@@ -134,7 +163,7 @@ export function createAgentRecord(system: string, fingerprint: string): { record
     record: {
       agentId: newAgentId(),
       system,
-      tokenHash: hashToken(token),
+      tokenDigest: digestToken(token).toString("hex"),
       logEnrollment: `enrollment/${randomUUID()}`,
       fingerprint,
       createdAt: Date.now(),

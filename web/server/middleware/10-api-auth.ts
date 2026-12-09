@@ -7,8 +7,9 @@ import { authenticate, authenticateAgent, bearerToken } from "../utils/auth";
 //   consumes the ticket. Plain HTTP on /api/ws is denied.
 // - POST /api/metrics, POST /api/ws-ticket: operator Basic OR enrolled-agent Bearer.
 // - AGENT_ONLY routes (log source sync, log batches): enrolled-agent Bearer only; operators
-//   get 403. The verified principal is left on event.context.agent so the
-//   handler takes the system from the token without a second scrypt pass.
+//   get 403.
+// - A verified agent is left on event.context.agent, so handlers take the
+//   system from the token without a second registry lookup.
 // - Everything else (API and pages): operator Basic only.
 const AGENT_AND_OPERATOR: Record<string, string[]> = {
   "/api/metrics": ["POST"],
@@ -98,7 +99,11 @@ export default defineEventHandler(async (event) => {
       checkCsrf(event);
       return;
     }
-    if (await authenticateAgent(bearerToken(getHeader(event, "authorization")))) return;
+    const agent = await authenticateAgent(bearerToken(getHeader(event, "authorization")));
+    if (agent) {
+      event.context.agent = agent;
+      return;
+    }
     deny(event);
   }
 

@@ -61,7 +61,7 @@ sequenceDiagram
     Note over A,WS: Once - enrollment (pairing code, dashboard approval) saves AGENT_TOKEN to the agent .env
     loop Every connect and reconnect attempt
         A->>API: POST with Authorization Bearer AGENT_TOKEN
-        API->>API: scrypt-verify token, resolve agentId and system
+        API->>API: verify token digest, resolve agentId and system
         API->>Store: mintWsTicket(agent, agentId, system)
         API-->>A: 200 with ticket and system
         A->>WS: GET /api/ws?type=server&name=SYSTEM&ticket=T
