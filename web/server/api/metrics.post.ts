@@ -1,17 +1,16 @@
 import type { Metrics } from "../../../shared/types";
 
 import { metricsSchema } from "~/shared/schemas.zod";
-import { authenticate, authenticateAgent, bearerToken } from "../utils/auth";
+import { authenticate, type AgentPrincipal } from "../utils/auth";
 import { touchAgent } from "../utils/agentStore";
 
-// S1: agent ingestion. The middleware already enforced operator-or-agent auth.
+// S1: agent ingestion. The middleware already enforced operator-or-agent auth
+// and left a verified agent on event.context.agent.
 // The system name is taken from the enrolled agent's token binding — a body
 // `name` that disagrees is a 403 (an agent cannot impersonate another system).
 export default defineEventHandler(async (event) => {
   const operator = authenticate(event);
-  const agent = operator
-    ? null
-    : await authenticateAgent(bearerToken(getHeader(event, "authorization")));
+  const agent = operator ? null : (event.context.agent as AgentPrincipal | undefined) ?? null;
   if (!operator && !agent) {
     throw createError({ statusCode: 401, statusMessage: "Authentication required" });
   }
