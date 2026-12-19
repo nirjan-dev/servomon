@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { apiBodyValidator, boundedString } from "../../utils/apiBody";
 import { enrollRateLimited, findPendingByAgent, findPendingBySystem, hashCollectorSecret, mintEnrollCode, setEnrollRequest } from "../../utils/ticketStore";
 import { getAgent, isSystemTaken } from "../../utils/agentStore";
 
@@ -10,20 +11,20 @@ import { getAgent, isSystemTaken } from "../../utils/agentStore";
 // The caller also submits a device-only collector secret (never displayed).
 // Collection requires proving knowledge of that secret, so knowing the
 // public metadata and pairing code is not enough to take the token.
-const requestSchema = z.object({
-  system: z.string().min(1).max(64).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/),
-  agentId: z.string().min(1).max(128),
-  fingerprint: z.string().min(8).max(128),
-  collectorSecret: z.string().min(32).max(128),
-});
+const validateRequest = apiBodyValidator(z.object({
+  system: boundedString(1, 64).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/),
+  agentId: boundedString(1, 128),
+  fingerprint: boundedString(8, 128),
+  collectorSecret: boundedString(32, 128),
+}));
 
 export default defineEventHandler(async (event) => {
   const ip = getRequestIP(event, { xForwardedFor: true }) ?? "unknown";
   if (enrollRateLimited(ip)) {
     throw createError({ statusCode: 429, statusMessage: "Too many enrollment requests" });
   }
-  const body = await readValidatedBody(event, requestSchema.safeParse);
-  if (body.error) {
+  const body = await readValidatedBody(event, validateRequest);
+  if (!body.success) {
     throw createError({ statusCode: 400, message: "Invalid enrollment request", data: body.error.issues });
   }
   if (await isSystemTaken(body.data.system)) {

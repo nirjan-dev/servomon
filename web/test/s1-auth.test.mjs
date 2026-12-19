@@ -460,6 +460,54 @@ test("operator can list systems", { skip: !LOCAL && "needs credentials: local on
   assert.ok(Array.isArray(await res.json()));
 });
 
+test("invalid system config returns structured validation issues", { skip: !LOCAL && "needs credentials: local only" }, async () => {
+  const res = await fetch(`${base}/api/system-config`, {
+    method: "PUT",
+    headers: { authorization: BASIC, "content-type": "application/json" },
+    body: JSON.stringify({ enableAlerts: "false" }),
+  });
+  assert.equal(res.status, 400);
+  assert.deepEqual((await res.json()).data, {
+    name: "ZodError",
+    issues: [
+      { code: "invalid_type", expected: "boolean", received: "string", path: ["enableAlerts"], message: "Expected boolean, received string" },
+      { code: "invalid_type", expected: "string", received: "undefined", path: ["system"], message: "Required" },
+    ],
+  });
+});
+
+test("enrollment reports malformed fields without echoing collector secrets", { skip: !LOCAL && "local only" }, async () => {
+  const collectorSecret = "private-value";
+  const res = await fetch(`${base}/api/enroll/request`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ system: "bad name", agentId: "\u{10437}".repeat(65), fingerprint: [], collectorSecret }),
+  });
+  assert.equal(res.status, 400);
+  const body = await res.json();
+  assert.ok(!JSON.stringify(body).includes(collectorSecret));
+  assert.deepEqual(body.data, [
+    { code: "invalid_string", validation: "regex", path: ["system"], message: "Invalid" },
+    { code: "too_big", maximum: 128, type: "string", inclusive: true, exact: false, path: ["agentId"], message: "String must contain at most 128 character(s)" },
+    { code: "invalid_type", expected: "string", received: "array", path: ["fingerprint"], message: "Expected string, received array" },
+    { code: "too_small", minimum: 32, type: "string", inclusive: true, exact: false, path: ["collectorSecret"], message: "String must contain at least 32 character(s)" },
+  ]);
+});
+
+test("invalid process metrics identify the failing array entry", { skip: !LOCAL && "needs credentials: local only" }, async () => {
+  const sample = metricsFixture(SYS_A);
+  sample.processes[0].pid = "not a number";
+  const res = await fetch(`${base}/api/metrics`, {
+    method: "POST",
+    headers: { authorization: BASIC, "content-type": "application/json" },
+    body: JSON.stringify(sample),
+  });
+  assert.equal(res.status, 400);
+  assert.deepEqual((await res.json()).data, [
+    { code: "invalid_type", expected: "number", received: "string", path: ["processes", 0, "pid"], message: "Expected number, received string" },
+  ]);
+});
+
 test("operator can update and read system config", { skip: !LOCAL && "needs credentials: local only" }, async () => {
   const put = await fetch(`${base}/api/system-config`, {
     method: "PUT",

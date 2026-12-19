@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { apiBodyValidator, boundedString } from "../../utils/apiBody";
 import { deleteEnrollRequest, getEnrollRequest, setEnrollRequest } from "../../utils/ticketStore";
 import { createAgentRecord, getAgent, isSystemTaken, saveAgent, withAgentRegistryLock } from "../../utils/agentStore";
 
@@ -6,11 +7,11 @@ import { createAgentRecord, getAgent, isSystemTaken, saveAgent, withAgentRegistr
 // persists the enrolled agent. Denial is a separate route.
 //
 // Serialize the name/id check and registry write with other approvals and revocations.
-const approveSchema = z.object({ code: z.string().min(1).max(32) });
+const validateApproval = apiBodyValidator(z.object({ code: boundedString(1, 32) }));
 
 export default defineEventHandler(async (event) => {
-  const body = await readValidatedBody(event, approveSchema.safeParse);
-  if (body.error) {
+  const body = await readValidatedBody(event, validateApproval);
+  if (!body.success) {
     throw createError({ statusCode: 400, message: "Invalid approval request", data: body.error.issues });
   }
   return withAgentRegistryLock(async () => {

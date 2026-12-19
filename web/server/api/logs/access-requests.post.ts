@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
+import { boundedString } from "../../utils/apiBody";
 import { verifyOperator } from "../../utils/auth";
 import { auditLogAccess, hashReviewCode, readAccessBody } from "../../utils/logAccess";
 import { currentSource, logDestinationSchema, SOURCE_ID } from "../../utils/logSources";
@@ -7,7 +8,7 @@ import { logStore } from "../../utils/logStore";
 
 const schema = z.object({
   system: z.string().max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/),
-  enrollment: z.string().min(1).max(128),
+  enrollment: boundedString(1, 128),
   source: z.string().regex(SOURCE_ID),
   destination: logDestinationSchema,
 }).strict();

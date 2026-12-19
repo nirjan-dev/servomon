@@ -8,7 +8,7 @@ import { logStore } from "../../utils/logStore";
 const code = z.string().regex(REVIEW_CODE);
 const schema = z.union([
   z.object({ code }).strict(),
-  z.object({ code, request: z.string().uuid(), decision: z.enum(["session", "reusable", "deny"]) }).strict(),
+  z.object({ code, request: z.guid(), decision: z.enum(["session", "reusable", "deny"]) }).strict(),
 ]);
 
 export default defineEventHandler(async (event) => {

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { boundedString } from "../../utils/apiBody";
 import { SOURCE_ID } from "../../utils/logSources";
 import { LogStoreBusy, logStore } from "../../utils/logStore";
 
@@ -21,7 +22,7 @@ const bodySchema = z
     to: z.number().int().nonnegative().optional(),
     severities: z.array(z.enum(["emergency", "alert", "critical", "error", "warning", "notice", "info", "debug", "unknown"])).max(9).optional(),
     streams: z.array(z.enum(["stdout", "stderr", "tty", "journal", "kernel"])).max(5).optional(),
-    text: z.string().max(256).optional(),
+    text: boundedString(0, 256).optional(),
     before: z.number().int().positive().optional(),
     after: z.number().int().nonnegative().optional(),
     cursorGeneration: z.number().int().nonnegative().optional(),
