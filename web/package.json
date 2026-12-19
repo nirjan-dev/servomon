@@ -38,7 +38,7 @@
     "@unovis/ts": "^1.7.1",
     "@unovis/vue": "^1.7.1",
     "web-push": "^3.6.7",
-    "zod": "^3.24.1"
+    "zod": "^4.6.6"
   },
   "pnpm": {
     "overrides": {
