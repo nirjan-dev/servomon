@@ -1,7 +1,7 @@
 import { defineConfig } from "vitepress";
 import { withMermaid } from "vitepress-plugin-mermaid";
 
-export default withMermaid(
+const config = withMermaid(
   defineConfig({
     title: "Servomon",
     description: "Your Linux servers, live — from homelab to hosted.",
@@ -44,3 +44,9 @@ export default withMermaid(
     },
   }),
 );
+
+// The plugin assumes hoisted dependencies. Prebundle Mermaid itself so Vite
+// resolves its CommonJS imports (including dayjs) inside pnpm's package tree.
+config.vite = { ...config.vite, optimizeDeps: { include: ["mermaid"] } };
+
+export default config;
