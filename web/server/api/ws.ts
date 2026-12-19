@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { commandResultSchema } from "~/shared/schemas.zod";
 import { z } from "zod";
 import { getAgent } from "../utils/agentStore";
+import { boundedString } from "../utils/apiBody";
 import { consumeWsTicket } from "../utils/ticketStore";
 
 // S1: authenticated command bus. Entry is gated by the `upgrade` hook — a
@@ -101,20 +102,20 @@ const commandMessageSchema = z.union([
     type: z.literal("process"),
     action: z.literal("kill"),
     pid: z.string().regex(/^[1-9][0-9]{0,6}$/),
-    processName: z.string().max(256),
-    system: z.string().min(1).max(64),
+    processName: boundedString(0, 256),
+    system: boundedString(1, 64),
   }),
   z.object({
     type: z.literal("docker"),
     action: z.union([z.literal("stop"), z.literal("pause"), z.literal("unpause")]),
-    containerName: z.string().min(1).max(256),
-    system: z.string().min(1).max(64),
+    containerName: boundedString(1, 256),
+    system: boundedString(1, 64),
   }),
 ]);
 
 const agentResultSchema = commandResultSchema.and(
   z.object({
-    data: z.object({ commandId: z.string().min(1).max(64) }).passthrough(),
+    data: z.object({ commandId: boundedString(1, 64) }).passthrough(),
   }),
 );
 

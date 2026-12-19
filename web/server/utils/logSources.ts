@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { canonicalLogDestination } from "../../shared/logAccess";
 import { isCurrentEnrollment, listAgents, logEnrollmentOf, type AgentEnrollment } from "./agentStore";
+import { boundedString } from "./apiBody";
 import { type AppliedState, type CaptureMode, type CoverageGap, type LogAccessStatus, logStore, type SessionEndReason } from "./logStore";
 
 // Log source catalog: the sources each host's local policy lets Servomon
@@ -32,7 +33,7 @@ const sourceSchema = z
   .object({
     id: z.string().regex(SOURCE_ID),
     kind: z.enum(["docker", "journal"]),
-    name: z.string().min(1).max(128).regex(PRINTABLE),
+    name: boundedString(1, 128).regex(PRINTABLE),
     state: z.enum([
       "created", "running", "paused", "restarting", "removing", "exited", "dead",
       "active", "inactive", "failed", "activating", "deactivating", "reloading",
@@ -42,7 +43,7 @@ const sourceSchema = z
     access: z.enum(["list", "timed", "capture"]),
     // Identifies one host grant: sharing again creates a new grant, which starts Off.
     grant: z.string().regex(GRANT_ID).optional(),
-    approval: z.string().uuid().optional(),
+    approval: z.guid().optional(),
     replacedBy: z.string().regex(DOCKER_SOURCE_ID).optional(),
   })
   .strict()
@@ -59,10 +60,10 @@ const coverageSchema = z.discriminatedUnion("status", [
 /** What the agent is doing for each capture session it knows; agents without capture omit it. */
 const captureSchema = z
   .object({
-    session: z.string().uuid(),
+    session: z.guid(),
     state: z.enum(["reading", "waiting", "failed", "stopped"]),
     reason: z.enum(["unsupported", "missing", "denied", "error"]).optional(),
-    drops: z.object({ epoch: z.string().uuid(), count: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }).strict().optional(),
+    drops: z.object({ epoch: z.guid(), count: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }).strict().optional(),
   })
   .strict()
   .refine((capture) => capture.state !== "stopped" || (capture.drops !== undefined && capture.reason === undefined),

@@ -1,14 +1,15 @@
 import { z } from "zod";
+import { apiBodyValidator } from "../utils/apiBody";
 
-const systemConfigEditSchema = z.object({
+const validateConfigEdit = apiBodyValidator(z.object({
   enableAlerts: z.boolean().optional(),
   system: z.string(),
-});
+}));
 
 export default defineEventHandler(async (event) => {
-  const body = await readValidatedBody(event, systemConfigEditSchema.safeParse);
+  const body = await readValidatedBody(event, validateConfigEdit);
 
-  if (body.error) {
+  if (!body.success) {
     throw createError({
       statusCode: 400,
       data: body.error,

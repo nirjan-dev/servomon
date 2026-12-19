@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { ATTENTION_REASON } from "../../../shared/logAttention";
 import { isCurrentEnrollment } from "../../utils/agentStore";
+import { boundedString } from "../../utils/apiBody";
 import { sendAlert } from "../../utils/alerts";
 import type { AgentPrincipal } from "../../utils/auth";
 import { readBoundedJson } from "../../utils/logAccess";
@@ -24,7 +25,7 @@ const MESSAGE_ID = /^[0-9a-f]{32}$/;
 
 const metaSchema = z
   .object({
-    unit: z.string().min(1).max(128).regex(PRINTABLE).nullable(),
+    unit: boundedString(1, 128).regex(PRINTABLE).nullable(),
     boot: z.string().regex(BOOT_ID).nullable(),
     priority: z.number().int().min(0).max(7).nullable(),
     messageId: z.string().regex(MESSAGE_ID).nullable().optional(),
@@ -40,15 +41,15 @@ const recordSchema = z
     truncated: z.boolean(),
     meta: metaSchema.optional(),
     // Native reader position, never interpreted as application text or shown in Browse.
-    position: z.string().max(256).regex(PRINTABLE).optional(),
+    position: boundedString(0, 256).regex(PRINTABLE).optional(),
     historical: z.boolean().optional(),
   })
   .strict();
 
 const batchSchema = z
   .object({
-    batch: z.string().uuid(),
-    session: z.string().uuid(),
+    batch: z.guid(),
+    session: z.guid(),
     source: z.string().regex(SOURCE_ID),
     /** Records the agent had to drop before this batch (queue full). */
     dropped: z.number().int().nonnegative().max(1e9),

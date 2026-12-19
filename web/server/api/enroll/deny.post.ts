@@ -1,12 +1,13 @@
 import { z } from "zod";
+import { apiBodyValidator, boundedString } from "../../utils/apiBody";
 import { deleteEnrollRequest, getEnrollRequest, setEnrollRequest } from "../../utils/ticketStore";
 
 // S1: operator-only. Denies a pending enrollment request.
-const denySchema = z.object({ code: z.string().min(1).max(32) });
+const validateDenial = apiBodyValidator(z.object({ code: boundedString(1, 32) }));
 
 export default defineEventHandler(async (event) => {
-  const body = await readValidatedBody(event, denySchema.safeParse);
-  if (body.error) {
+  const body = await readValidatedBody(event, validateDenial);
+  if (!body.success) {
     throw createError({ statusCode: 400, message: "Invalid denial request", data: body.error.issues });
   }
   const record = getEnrollRequest(body.data.code);

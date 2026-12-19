@@ -1,8 +1,11 @@
 import type { Metrics } from "../../../shared/types";
 
 import { metricsSchema } from "~/shared/schemas.zod";
+import { apiBodyValidator } from "../utils/apiBody";
 import { authenticate, type AgentPrincipal } from "../utils/auth";
 import { touchAgent } from "../utils/agentStore";
+
+const validateMetrics = apiBodyValidator(metricsSchema);
 
 // S1: agent ingestion. The middleware already enforced operator-or-agent auth
 // and left a verified agent on event.context.agent.
@@ -15,9 +18,7 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 401, statusMessage: "Authentication required" });
   }
 
-  const metricsData = await readValidatedBody(event, (body) =>
-    metricsSchema.safeParse(body)
-  );
+  const metricsData = await readValidatedBody(event, validateMetrics);
 
   if (!metricsData.success) {
     throw createError({
