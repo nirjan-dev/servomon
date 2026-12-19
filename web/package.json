@@ -42,6 +42,7 @@
   },
   "pnpm": {
     "overrides": {
+      "@vercel/nft@1.11.23>@mapbox/node-pre-gyp": "https://codeload.github.com/mapbox/node-pre-gyp/tar.gz/e39452083f17b598dcdc2ab06f04bba02be12114",
       "crossws": "0.4.16",
       "workbox-build@7.4.1>glob": "14.0.9"
     }
