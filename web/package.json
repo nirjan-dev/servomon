@@ -21,7 +21,7 @@
     "@flydotio/dockerfile": "^0.5.9",
     "@iconify-json/lucide": "^1.2.147",
     "@kgierke/nuxt-basic-auth": "1.7.0",
-    "@nuxt/ui": "^4.12.0",
+    "@nuxt/ui": "^4.13.3",
     "@vite-pwa/assets-generator": "^1.0.4",
     "@vite-pwa/nuxt": "1.1.1",
     "nuxt": "^4.7.1",
@@ -43,6 +43,7 @@
   "pnpm": {
     "overrides": {
       "@vercel/nft@1.11.23>@mapbox/node-pre-gyp": "https://codeload.github.com/mapbox/node-pre-gyp/tar.gz/e39452083f17b598dcdc2ab06f04bba02be12114",
+      "archiver@8.0.0>readdir-glob": "4.0.0",
       "crossws": "0.4.16",
       "workbox-build@7.4.1>glob": "14.0.9"
     }
